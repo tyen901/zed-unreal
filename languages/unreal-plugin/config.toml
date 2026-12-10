@@ -1,0 +1,10 @@
+name = "Unreal Plugin"
+grammar = "json"
+path_suffixes = ["uplugin"]
+autoclose_before = ",]}"
+tab_size = 4
+brackets = [
+  { start = "{", end = "}", close = true, newline = true },
+  { start = "[", end = "]", close = true, newline = true },
+  { start = '"', end = '"', close = true, newline = false, not_in = ["string"] },
+]

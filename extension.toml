@@ -1,0 +1,9 @@
+id = "unreal-engine-workspace"
+name = "Unreal Engine Workspace"
+description = "Unreal project and plugin descriptors, C++ reflection snippets, and native Windows UnrealBuildTool integration."
+version = "0.1.0"
+repository = "https://github.com/tyen901/zed-unreal"
+schema_version = 1
+authors = ["Tom Campbell"]
+languages = ["languages/unreal-project", "languages/unreal-plugin"]
+snippets = ["snippets/c++.json"]

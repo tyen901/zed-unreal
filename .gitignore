@@ -1,0 +1,16 @@
+.work/
+target/
+/.zed/
+**/.vs/
+**/.cache/
+**/Binaries/
+**/Intermediate/
+**/Saved/
+**/DerivedDataCache/
+**/compile_commands.json
+/samples/**/.zed/
+/samples/**/.clangd
+/grammars/
+/extension.wasm
+
+/samples/**/.clang-tidy

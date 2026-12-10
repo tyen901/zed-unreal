@@ -1,0 +1,22 @@
+{
+  "Unreal reflected property": {
+    "prefix": "ueproperty",
+    "body": [
+      "UPROPERTY(${1:EditAnywhere}, Category = \"$2\")",
+      "${3:float} ${4:Value};"
+    ]
+  },
+  "Unreal reflected function": {
+    "prefix": "uefunction",
+    "body": [
+      "UFUNCTION(${1:BlueprintCallable}, Category = \"$2\")",
+      "${3:void} ${4:Run}($5);"
+    ]
+  },
+  "Unreal log": {
+    "prefix": "uelog",
+    "body": [
+      "UE_LOG(${1:LogTemp}, ${2:Display}, TEXT(\"$3\")$4);"
+    ]
+  }
+}
