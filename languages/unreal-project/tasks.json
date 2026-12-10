@@ -1,32 +1,40 @@
 [
   {
     "label": "Unreal: Build Editor",
-    "command": "$ErrorActionPreference='Stop'; $hostProcess=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$PID); while($hostProcess -and $hostProcess.Name -ine 'Zed.exe') { $hostProcess=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$hostProcess.ParentProcessId) }; $data=Join-Path $env:LOCALAPPDATA 'Zed'; if($hostProcess.CommandLine -match '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|([^\\s]+))'){ $data=($Matches[1]+$Matches[2]) }; $ext='unreal-engine-workspace'; $manifest=Join-Path $data (\"extensions/installed/\"+$ext+\"/tools/Cargo.toml\"); $target=Join-Path $data (\"extensions/work/\"+$ext+\"/native\"); & cargo run --quiet --release --locked --manifest-path $manifest --target-dir $target -- $env:ZED_UNREAL_ACTION; exit $LASTEXITCODE",
-    "cwd": "$ZED_WORKTREE_ROOT",
+    "command": "$ErrorActionPreference='Stop'; $z=Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; while($z -and $z.Name -ine 'Zed.exe') { $z=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$z.ParentProcessId) }; $data=Join-Path $env:LOCALAPPDATA 'Zed'; if($z.CommandLine -match '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|([^\\s]+))'){ $data=$Matches[1]+$Matches[2] }; & (Join-Path $data 'extensions/installed/unreal-engine-workspace/tools/run.cmd') $data; exit $LASTEXITCODE",
+    "cwd": "$ZED_DIRNAME",
     "env": {
       "ZED_UNREAL_PROJECT": "$ZED_FILE",
-      "ZED_UNREAL_WORKSPACE": "$ZED_WORKTREE_ROOT",
+      "ZED_UNREAL_WORKSPACE": "${ZED_WORKTREE_ROOT:.}",
       "ZED_UNREAL_ACTION": "build"
     },
     "shell": {
       "program": "powershell.exe"
     },
-    "reveal": "no_focus",
-    "save": "all"
+    "reveal": "always",
+    "save": "all",
+    "tags": [
+      "unreal-project-tools"
+    ],
+    "show_command": false
   },
   {
     "label": "Unreal: Refresh C++ index",
-    "command": "$ErrorActionPreference='Stop'; $hostProcess=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$PID); while($hostProcess -and $hostProcess.Name -ine 'Zed.exe') { $hostProcess=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$hostProcess.ParentProcessId) }; $data=Join-Path $env:LOCALAPPDATA 'Zed'; if($hostProcess.CommandLine -match '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|([^\\s]+))'){ $data=($Matches[1]+$Matches[2]) }; $ext='unreal-engine-workspace'; $manifest=Join-Path $data (\"extensions/installed/\"+$ext+\"/tools/Cargo.toml\"); $target=Join-Path $data (\"extensions/work/\"+$ext+\"/native\"); & cargo run --quiet --release --locked --manifest-path $manifest --target-dir $target -- $env:ZED_UNREAL_ACTION; exit $LASTEXITCODE",
-    "cwd": "$ZED_WORKTREE_ROOT",
+    "command": "$ErrorActionPreference='Stop'; $z=Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; while($z -and $z.Name -ine 'Zed.exe') { $z=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$z.ParentProcessId) }; $data=Join-Path $env:LOCALAPPDATA 'Zed'; if($z.CommandLine -match '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|([^\\s]+))'){ $data=$Matches[1]+$Matches[2] }; & (Join-Path $data 'extensions/installed/unreal-engine-workspace/tools/run.cmd') $data; exit $LASTEXITCODE",
+    "cwd": "$ZED_DIRNAME",
     "env": {
       "ZED_UNREAL_PROJECT": "$ZED_FILE",
-      "ZED_UNREAL_WORKSPACE": "$ZED_WORKTREE_ROOT",
+      "ZED_UNREAL_WORKSPACE": "${ZED_WORKTREE_ROOT:.}",
       "ZED_UNREAL_ACTION": "refresh"
     },
     "shell": {
       "program": "powershell.exe"
     },
-    "reveal": "no_focus",
-    "save": "all"
+    "reveal": "always",
+    "save": "all",
+    "tags": [
+      "unreal-project-tools"
+    ],
+    "show_command": false
   }
 ]

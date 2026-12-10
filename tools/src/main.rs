@@ -192,6 +192,16 @@ fn run(a: Args) -> Result<()> {
         }
         Action::Configure | Action::Build | Action::Refresh => {
             let ws = dunce::canonicalize(a.workspace.as_deref().unwrap_or(p.parent().unwrap()))?;
+            // Opening just a .uproject in Zed makes that file a single-file worktree.
+            let ws = if ws == p {
+                p.parent().unwrap().to_owned()
+            } else {
+                ws
+            };
+            ensure!(
+                ws.is_dir() && p.starts_with(&ws),
+                "The Zed worktree must contain the .uproject"
+            );
             let targets = if matches!(a.action, Action::Refresh) {
                 query(&e, &p)?
             } else if let Some(existing) = engine::cached(&p)? {

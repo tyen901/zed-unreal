@@ -1,7 +1,7 @@
 id = "unreal-engine-workspace"
 name = "Unreal Engine Workspace"
-description = "Unreal project and plugin descriptors, C++ reflection snippets, and native Windows UnrealBuildTool integration."
-version = "0.1.0"
+description = "Open a .uproject and use its Run button or Task: Spawn to index or build with UnrealBuildTool on Windows."
+version = "0.1.1"
 repository = "https://github.com/tyen901/zed-unreal"
 schema_version = 1
 authors = ["Tom Campbell"]

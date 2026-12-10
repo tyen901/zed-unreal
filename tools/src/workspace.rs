@@ -165,7 +165,7 @@ fn task(
     if lint {
         env["ZED_UNREAL_FILE"] = json!("$ZED_FILE")
     }
-    json!({"label":label,"command":language_task()["command"],"cwd":"$ZED_WORKTREE_ROOT","env":env,"shell":{"program":"powershell.exe"},"save":"all","reveal":"no_focus"})
+    json!({"label":label,"command":language_task()["command"],"cwd":"$ZED_WORKTREE_ROOT","env":env,"shell":{"program":"powershell.exe"},"save":"all","reveal":"always","show_command":false})
 }
 pub fn configure(
     root: &Path,
