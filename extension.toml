@@ -1,9 +1,13 @@
 id = "unreal-engine-workspace"
 name = "Unreal Engine Workspace"
-description = "Open a .uproject and use its Run button or Task: Spawn to index or build with UnrealBuildTool on Windows."
-version = "0.1.1"
+description = "Open a .uproject for Unreal C++ indexing, linting and native UnrealBuildTool tasks on Windows."
+version = "0.1.2"
 repository = "https://github.com/tyen901/zed-unreal"
 schema_version = 1
 authors = ["Tom Campbell"]
 languages = ["languages/unreal-project", "languages/unreal-plugin"]
 snippets = ["snippets/c++.json"]
+
+[language_servers.unreal-project-setup]
+name = "Unreal Project Setup"
+languages = ["Unreal Project"]

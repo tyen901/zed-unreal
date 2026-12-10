@@ -1,7 +1,7 @@
 [
   {
     "label": "Unreal: Build Editor",
-    "command": "$ErrorActionPreference='Stop'; $z=Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; while($z -and $z.Name -ine 'Zed.exe') { $z=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$z.ParentProcessId) }; $data=Join-Path $env:LOCALAPPDATA 'Zed'; if($z.CommandLine -match '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|([^\\s]+))'){ $data=$Matches[1]+$Matches[2] }; & (Join-Path $data 'extensions/installed/unreal-engine-workspace/tools/run.cmd') $data; exit $LASTEXITCODE",
+    "command": "$ErrorActionPreference='Stop'; $z=Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; while($z -and $z.Name -ine 'Zed.exe') { $z=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$z.ParentProcessId) }; $data=Join-Path $env:LOCALAPPDATA 'Zed'; if($z.CommandLine -match '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|([^\\s]+))'){ $data=$Matches[1]+$Matches[2] }; & (Join-Path $data 'extensions/installed/unreal-engine-workspace/tools/run.cmd'); exit $LASTEXITCODE",
     "cwd": "$ZED_DIRNAME",
     "env": {
       "ZED_UNREAL_PROJECT": "$ZED_FILE",
@@ -20,7 +20,7 @@
   },
   {
     "label": "Unreal: Refresh C++ index",
-    "command": "$ErrorActionPreference='Stop'; $z=Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; while($z -and $z.Name -ine 'Zed.exe') { $z=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$z.ParentProcessId) }; $data=Join-Path $env:LOCALAPPDATA 'Zed'; if($z.CommandLine -match '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|([^\\s]+))'){ $data=$Matches[1]+$Matches[2] }; & (Join-Path $data 'extensions/installed/unreal-engine-workspace/tools/run.cmd') $data; exit $LASTEXITCODE",
+    "command": "$ErrorActionPreference='Stop'; $z=Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; while($z -and $z.Name -ine 'Zed.exe') { $z=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$z.ParentProcessId) }; $data=Join-Path $env:LOCALAPPDATA 'Zed'; if($z.CommandLine -match '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|([^\\s]+))'){ $data=$Matches[1]+$Matches[2] }; & (Join-Path $data 'extensions/installed/unreal-engine-workspace/tools/run.cmd'); exit $LASTEXITCODE",
     "cwd": "$ZED_DIRNAME",
     "env": {
       "ZED_UNREAL_PROJECT": "$ZED_FILE",

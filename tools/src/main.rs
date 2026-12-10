@@ -1,8 +1,11 @@
+mod descriptor_server;
 mod engine;
+mod index;
 mod workspace;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use engine::{Engine, pick, query};
+use index::database_available;
 use std::{
     env, fs,
     hash::{DefaultHasher, Hash, Hasher},
@@ -12,6 +15,7 @@ use std::{
 
 #[derive(Clone, ValueEnum)]
 enum Action {
+    Serve,
     Configure,
     Info,
     Build,
@@ -62,14 +66,8 @@ struct Args {
     /// Index target retained across native tasks when a workspace has several editor targets.
     #[arg(long, env = "ZED_UNREAL_INDEX_TARGET")]
     index_target: Option<String>,
-    #[arg(
-        long,
-        env = "ZED_UNREAL_CONFIG",
-        default_value = "Development",
-        value_enum,
-        ignore_case = true
-    )]
-    config: Configuration,
+    #[arg(long, env = "ZED_UNREAL_CONFIG", value_enum, ignore_case = true)]
+    config: Option<Configuration>,
     #[arg(long, env = "ZED_UNREAL_FILE")]
     file: Option<PathBuf>,
 }
@@ -81,21 +79,37 @@ fn index_dir(e: &Engine, p: &Path, target: &str, config: &str) -> PathBuf {
     let project = p.parent().unwrap();
     // clangd already discovers these standard locations. Never overwrite an existing user database.
     for d in [project.to_path_buf(), project.join("build")] {
-        if has_database(&d) {
+        if database_available(&d) {
             return d;
         }
     }
     generated_dir(e, p, target, config)
 }
-fn generated_dir(e: &Engine, p: &Path, target: &str, config: &str) -> PathBuf {
+fn generated_root(e: &Engine, p: &Path) -> PathBuf {
     let mut key = DefaultHasher::new();
     (&e.root, &e.version, e.changelist).hash(&mut key);
     p.parent()
         .unwrap()
         .join(engine::INTERMEDIATE)
         .join(format!("{:016x}", key.finish()))
-        .join(target)
-        .join(config)
+}
+fn generated_dir(e: &Engine, p: &Path, target: &str, config: &str) -> PathBuf {
+    generated_root(e, p).join(target).join(config)
+}
+fn workspace_root(requested: Option<&Path>, project: &Path) -> Result<PathBuf> {
+    let folder = project.parent().unwrap();
+    let root = dunce::canonicalize(requested.unwrap_or(folder))?;
+    // An explicitly opened descriptor can be a single-file Zed worktree.
+    let root = if root == project {
+        folder.to_owned()
+    } else {
+        root
+    };
+    ensure!(
+        root.is_dir() && project.starts_with(&root),
+        "The Zed worktree must contain the .uproject"
+    );
+    Ok(root)
 }
 fn database(e: &Engine, p: &Path, target: &str, config: &str, out: &Path) -> Result<()> {
     fs::create_dir_all(out)?;
@@ -174,11 +188,15 @@ fn llvm_tool(name: &str) -> Result<PathBuf> {
         })
 }
 fn run(a: Args) -> Result<()> {
+    if matches!(a.action, Action::Serve) {
+        return descriptor_server::serve(a.workspace, a.engine, a.target, a.config);
+    }
     let p = engine::descriptor(&a.project)?;
     let e = Engine::resolve(&p, a.engine.as_deref())?;
     println!("{}: UE {} at {}", p.display(), e.version, e.root.display());
-    let config = a.config.as_str();
+    let config = a.config.unwrap_or(Configuration::Development).as_str();
     match a.action {
+        Action::Serve => unreachable!(),
         Action::Info => {
             let desc = engine::metadata(&p)?;
             for m in desc.modules {
@@ -191,17 +209,7 @@ fn run(a: Args) -> Result<()> {
             }
         }
         Action::Configure | Action::Build | Action::Refresh => {
-            let ws = dunce::canonicalize(a.workspace.as_deref().unwrap_or(p.parent().unwrap()))?;
-            // Opening just a .uproject in Zed makes that file a single-file worktree.
-            let ws = if ws == p {
-                p.parent().unwrap().to_owned()
-            } else {
-                ws
-            };
-            ensure!(
-                ws.is_dir() && p.starts_with(&ws),
-                "The Zed worktree must contain the .uproject"
-            );
+            let ws = workspace_root(a.workspace.as_deref(), &p)?;
             let targets = if matches!(a.action, Action::Refresh) {
                 query(&e, &p)?
             } else if let Some(existing) = engine::cached(&p)? {
@@ -233,7 +241,7 @@ fn run(a: Args) -> Result<()> {
             };
             let db = index_dir(&e, &p, index, config);
             let owned = generated_dir(&e, &p, index, config);
-            if (matches!(a.action, Action::Refresh) && db == owned) || !has_database(&db) {
+            if (matches!(a.action, Action::Refresh) && db == owned) || !database_available(&db) {
                 database(&e, &p, index, config, &db)?;
             }
             // Even after a C++ error, let clangd explain the failed build in the editor.
@@ -249,7 +257,7 @@ fn run(a: Args) -> Result<()> {
             let targets =
                 engine::cached(&p)?.context("Build or refresh the editor target first")?;
             let db = index_dir(&e, &p, pick(&targets, a.target.as_deref())?, config);
-            ensure!(has_database(&db), "Run Configure/Refresh first");
+            ensure!(database_available(&db), "Run Configure/Refresh first");
             let status = Command::new(llvm_tool("clang-tidy.exe")?)
                 .arg("-p")
                 .arg(db)

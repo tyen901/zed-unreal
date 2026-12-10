@@ -1,0 +1,11 @@
+[package]
+name = "zed-unreal-extension"
+version = "0.1.2"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"

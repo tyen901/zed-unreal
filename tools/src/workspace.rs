@@ -2,7 +2,24 @@ use crate::engine::{Engine, Target};
 use anyhow::{Context, Result};
 use jsonc_parser::cst::{CstInputValue as V, CstNode, CstObject, CstRootNode};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const CLANGD: &str = ".clangd";
+const INDEX_SECTION: &str = "# Zed Unreal: use UnrealBuildTool's model for this project";
+const COMPILE_FLAGS: &str = "CompileFlags:";
+const COMPILATION_DB: &str = "  CompilationDatabase: ";
+
+pub fn configured_database(project: &Path) -> Option<PathBuf> {
+    let folder = project.parent()?;
+    let text = fs::read_to_string(folder.join(CLANGD)).ok()?;
+    let mut section = text.lines().skip_while(|line| *line != INDEX_SECTION);
+    section.next()?;
+    (section.next()? == COMPILE_FLAGS).then_some(())?;
+    Some(folder.join(section.next()?.strip_prefix(COMPILATION_DB)?))
+}
 
 fn language_task() -> &'static Value {
     use std::sync::LazyLock;
@@ -242,8 +259,7 @@ pub fn configure(
     )?;
     settings(&directory.join("settings.json"))?;
     let project_dir = project.parent().unwrap();
-    let clang = project_dir.join(".clangd");
-    const SECTION: &str = "# Zed Unreal: use UnrealBuildTool's model for this project";
+    let clang = project_dir.join(CLANGD);
     let mut config = read(&clang, "")?;
     let relative = database
         .strip_prefix(project_dir)?
@@ -254,8 +270,8 @@ pub fn configure(
     } else {
         relative
     };
-    let section = format!("{SECTION}\nCompileFlags:\n  CompilationDatabase: {line}\n");
-    if let Some(start) = config.find(SECTION) {
+    let section = format!("{INDEX_SECTION}\n{COMPILE_FLAGS}\n{COMPILATION_DB}{line}\n");
+    if let Some(start) = config.find(INDEX_SECTION) {
         let end = config[start..]
             .split_inclusive('\n')
             .take(3)
