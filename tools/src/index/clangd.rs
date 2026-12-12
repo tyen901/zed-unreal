@@ -11,6 +11,14 @@ const DATABASE: &str = "# Zed Unreal: use UnrealBuildTool's model for this proje
 CompileFlags:
   CompilationDatabase: ";
 
+// clangd would otherwise parse a synthetic translation unit containing the
+// entire STL and the forced Unreal header on every language server start.
+const STANDARD_LIBRARY: &str = "# Zed Unreal: index standard headers through project includes
+Index:
+  StandardLibrary: false
+---
+";
+
 static BACKGROUND: LazyLock<String> = LazyLock::new(|| {
     format!(
         "# Zed Unreal: index project and plugin sources through their unity commands
@@ -29,6 +37,10 @@ fn section(config: &str) -> Option<(Range<usize>, &str)> {
         .split_once(DATABASE)
         .or_else(|| config.split_once(&DATABASE.replace('\n', "\r\n")))?;
     let line = after.split_inclusive('\n').next()?;
+    let before = before
+        .strip_suffix(STANDARD_LIBRARY)
+        .or_else(|| before.strip_suffix(&STANDARD_LIBRARY.replace('\n', "\r\n")))
+        .unwrap_or(before);
     let start = before
         .strip_suffix(BACKGROUND.as_str())
         .or_else(|| before.strip_suffix(&BACKGROUND.replace('\n', "\r\n")))
@@ -63,8 +75,19 @@ impl Database {
         } else {
             ""
         };
-        let desired = format!("{background}{DATABASE}{directory}\n");
-        if let Some((range, _)) = section(&config) {
+        let managed = section(&config).map(|(range, _)| range);
+        let user_preference = config.match_indices("StandardLibrary:").any(|(offset, _)| {
+            managed
+                .as_ref()
+                .is_none_or(|range| !range.contains(&offset))
+        });
+        let standard_library = if self.generated && !user_preference {
+            STANDARD_LIBRARY
+        } else {
+            ""
+        };
+        let desired = format!("{background}{standard_library}{DATABASE}{directory}\n");
+        if let Some(range) = managed {
             if &config[range.clone()] == desired.as_str() {
                 return Ok(());
             }
@@ -82,6 +105,47 @@ impl Database {
             config.push_str(&desired);
         }
         fs::write(path, config)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llvm::Llvm;
+
+    #[test]
+    fn generated_settings_are_idempotent_and_leave_user_fragments_alone() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path();
+        let file = folder.join(".clangd");
+        let mut db = Database {
+            dir: folder.join("Intermediate/Zed"),
+            generated: true,
+            llvm: Llvm {
+                root: folder.into(),
+                version: semver::Version::new(20, 1, 8),
+            },
+        };
+        db.configure(folder)?;
+        let original = fs::read_to_string(&file)?;
+        assert!(original.contains("StandardLibrary: false"));
+        db.configure(folder)?;
+        assert_eq!(original, fs::read_to_string(&file)?);
+        let user = "Index:\r\n  StandardLibrary: true\r\n---\r\n";
+        fs::write(&file, format!("{user}{}", original.replace('\n', "\r\n")))?;
+        db.configure(folder)?;
+        let updated = fs::read_to_string(&file)?;
+        assert!(updated.starts_with(user));
+        assert_eq!(updated.matches("StandardLibrary:").count(), 1);
+        assert_eq!(updated.matches("Background: Skip").count(), 1);
+        db.generated = false;
+        db.dir = folder.join("build");
+        db.configure(folder)?;
+        assert_eq!(
+            fs::read_to_string(&file)?,
+            format!("{user}{DATABASE}build\n")
+        );
         Ok(())
     }
 }

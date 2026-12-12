@@ -1,91 +1,23 @@
-use super::{CDB, PROJECT_SOURCES};
-use crate::engine::read_json;
-use anyhow::{Context, Result, ensure};
+use super::{
+    CDB, PROJECT_SOURCES,
+    model::{Module, TargetDetails},
+};
+use crate::engine::Engine;
+use anyhow::{Result, ensure};
 use regex_lite::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap, hash_map::Entry as CacheEntry},
+    collections::BTreeSet,
+    fmt::Write as _,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io::Write,
     path::{Path, PathBuf},
 };
+use walkdir::WalkDir;
 
 // TargetRules.NumIncludedBytesPerUnityCPP in UE 5.8.
 const UNITY_BYTES: u64 = 384 * 1024;
-
-pub(super) fn publish(from: &Path, dir: &Path, root: &Path) -> Result<(usize, usize)> {
-    let commands: Vec<UbtCommand> = read_json(&from.join(CDB))?;
-    ensure!(
-        !commands.is_empty(),
-        "UBT did not emit any project compile commands"
-    );
-    let mut groups = BTreeMap::<Flags, Vec<PathBuf>>::new();
-    for command in commands {
-        groups
-            .entry(command.flags()?)
-            .or_default()
-            .push(command.file);
-    }
-
-    let sources = Regex::new(&format!("(?i)^{PROJECT_SOURCES}$"))?;
-    let mut shared = HashMap::new();
-    let mut entries = Vec::new();
-    let mut files = 0;
-    let mut combined = 0;
-    for (flags, mut members) in groups {
-        // Expand shared options once per group, after grouping the small per-file records.
-        let response = write_content(dir, "rsp", &flags.response(&mut shared)?)?;
-        members.sort_unstable();
-        members.dedup();
-        files += members.len();
-        let mut members = members.into_iter().peekable();
-        let mut batch = String::new();
-        let mut bytes = 0;
-        while let Some(file) = members.next() {
-            if let Ok(path) = file.strip_prefix(root)
-                && sources.is_match(&path.to_string_lossy().replace('\\', "/"))
-            {
-                combined += 1;
-                bytes += file.metadata()?.len();
-                if batch.is_empty() {
-                    // New options must invalidate the previous background shard.
-                    batch.push_str("// ");
-                    batch.push_str(&response.to_string_lossy());
-                    batch.push('\n');
-                }
-                batch.push_str("#include \"");
-                batch.push_str(&file.to_string_lossy().replace('\\', "/"));
-                batch.push_str("\"\n");
-            }
-            // Open files and inferred header commands always use the real source.
-            entries.push(flags.entry(file, &response));
-            if !batch.is_empty() && (bytes >= UNITY_BYTES || members.peek().is_none()) {
-                let unit = write_content(dir, "cpp", &batch)?;
-                entries.push(flags.entry(unit, &response));
-                batch.clear();
-                bytes = 0;
-            }
-        }
-    }
-
-    // Publish last. On an identical refresh, leave clangd's file watcher asleep.
-    let path = dir.join(CDB);
-    let data = serde_json::to_vec(&entries)?;
-    if fs::read(&path).ok().as_deref() != Some(data.as_slice()) {
-        let mut stage = tempfile::NamedTempFile::new_in(dir)?;
-        stage.write_all(&data)?;
-        stage.persist(path)?;
-    }
-    Ok((files, entries.len() - combined))
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Flags {
-    directory: PathBuf,
-    compiler: String,
-    args: String,
-}
 
 #[derive(Serialize)]
 struct Entry {
@@ -94,88 +26,158 @@ struct Entry {
     arguments: [String; 3],
 }
 
-#[derive(Deserialize)]
-struct UbtCommand {
-    file: PathBuf,
-    directory: PathBuf,
-    command: String,
+struct Publisher<'a> {
+    output: &'a Path,
+    project: &'a Path,
+    engine: &'a Path,
+    sources: Regex,
+    entries: Vec<Entry>,
+    authored: usize,
+    generated: usize,
+    units: usize,
 }
 
-impl UbtCommand {
-    // UBT writes clang-cl @file.cpp.obj.rsp with one input or flag per line.
-    // Leave quoting and tokenization of C++ arguments to LLVM.
-    fn flags(&self) -> Result<Flags> {
-        let (compiler, rsp) =
-            self.command.trim().split_once(" @").with_context(|| {
-                format!("Expected UBT response file for {}", self.file.display())
-            })?;
-        let path = self.directory.join(rsp.trim_matches('"'));
-        let mut args = String::new();
-        let mut found = false;
-        let text =
-            fs::read_to_string(&path).with_context(|| format!("Reading {}", path.display()))?;
-        for line in options(&text) {
-            if Path::new(line.trim_matches('"')) == self.file {
-                found = true;
-            } else if !line.starts_with("/Fo") && !line.starts_with("/clang:-MD /clang:-MF") {
-                args.push_str(line);
-                args.push('\n');
-            }
-        }
-        ensure!(
-            found,
-            "Missing {} in {}",
-            self.file.display(),
-            path.display()
-        );
-        Ok(Flags {
-            directory: self.directory.clone(),
-            compiler: compiler.trim_matches('"').to_owned(),
-            args,
-        })
+pub(super) fn publish(
+    details: &Path,
+    dir: &Path,
+    root: &Path,
+    engine: &Engine,
+) -> Result<(usize, usize, usize)> {
+    let data = fs::read(details)?;
+    let target: TargetDetails<'_> = serde_json::from_slice(&data)?;
+    let mut db = Publisher {
+        output: dir,
+        project: root,
+        engine: &engine.root.join("Engine"),
+        sources: Regex::new(&format!("(?i)^{PROJECT_SOURCES}$"))?,
+        entries: Vec::new(),
+        authored: 0,
+        generated: 0,
+        units: 0,
+    };
+    for module in target.modules(root)?.into_values() {
+        db.module(&module)?;
     }
-}
+    ensure!(db.authored > 0, "UBT reported no project C++ sources");
 
-fn options(text: &str) -> impl Iterator<Item = &str> {
-    text.trim_start_matches('\u{feff}')
-        .lines()
-        .filter(|line| *line != "/c")
-}
-
-impl Flags {
-    // A subsequent MSVC build can replace UBT's shared response files.
-    fn response(&self, shared: &mut HashMap<PathBuf, String>) -> Result<String> {
-        let mut args = String::new();
-        for line in self.args.lines() {
-            if let Some(reference) = line.strip_prefix('@') {
-                let path = self.directory.join(reference.trim_matches('"'));
-                let text = match shared.entry(path) {
-                    CacheEntry::Occupied(entry) => entry.into_mut(),
-                    CacheEntry::Vacant(entry) => {
-                        let text = fs::read_to_string(entry.key())
-                            .with_context(|| format!("Reading {}", entry.key().display()))?;
-                        entry.insert(options(&text).collect::<Vec<_>>().join("\n"))
-                    }
-                };
-                args.push_str(text);
-            } else {
-                args.push_str(line);
-            }
-            args.push('\n');
-        }
-        Ok(args)
+    // Publish only after all referenced files exist. Do not wake clangd's
+    // database watcher when the model is unchanged.
+    let path = dir.join(CDB);
+    let data = serde_json::to_vec(&db.entries)?;
+    if fs::read(&path).ok().as_deref() != Some(data.as_slice()) {
+        let mut stage = tempfile::NamedTempFile::new_in(dir)?;
+        stage.write_all(&data)?;
+        stage.persist(path)?;
     }
+    Ok((db.authored, db.generated, db.units))
+}
 
-    fn entry(&self, file: PathBuf, response: &Path) -> Entry {
-        Entry {
+impl Publisher<'_> {
+    fn entry(&mut self, module: &Module, response: &Path, file: PathBuf) {
+        self.entries.push(Entry {
             arguments: [
-                self.compiler.clone(),
+                module.settings.compiler_path.display().to_string(),
                 format!("@{}", response.display()),
                 file.display().to_string(),
             ],
-            directory: self.directory.clone(),
+            directory: self.engine.join("Source"),
             file,
+        });
+    }
+
+    fn module(&mut self, module: &Module) -> Result<()> {
+        let mut sources = BTreeSet::new();
+        for dir in &module.sources {
+            for item in WalkDir::new(dir) {
+                let item = item?;
+                if item.file_type().is_file()
+                    && item.path().extension().is_some_and(|ext| {
+                        ["cpp", "cc", "cxx", "c"]
+                            .iter()
+                            .any(|kind| ext.eq_ignore_ascii_case(kind))
+                    })
+                {
+                    sources.insert(item.into_path());
+                }
+            }
         }
+        if sources.is_empty() {
+            return Ok(());
+        }
+
+        let flags = |language| {
+            let args = module.settings.response(language)?;
+            write_content(self.output, "rsp", &args)
+        };
+        let cpp = flags("cpp")?;
+        let mut c = None;
+        let mut groups = Vec::<Vec<PathBuf>>::new();
+        let mut bytes = 0;
+        self.authored += sources.len();
+        for file in sources {
+            let relative = file
+                .strip_prefix(self.project)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let is_c = file.extension().is_some_and(|ext| ext == "c");
+            if is_c && c.is_none() {
+                c = Some(flags("c")?);
+            }
+            if self.sources.is_match(&relative) {
+                if groups.is_empty() || bytes >= UNITY_BYTES {
+                    groups.push(Vec::new());
+                    bytes = 0;
+                }
+                bytes += file.metadata()?.len();
+                groups.last_mut().unwrap().push(file.clone());
+            } else {
+                self.units += 1;
+            }
+            // clangd uses the standalone command for every opened file and header.
+            let response = if is_c { c.as_ref().unwrap() } else { &cpp };
+            self.entry(module, response, file);
+        }
+
+        // Use the same module flags for UHT output. Spread generated code
+        // across the existing jobs so it does not need a second header parse.
+        let mut generated = BTreeSet::new();
+        for dir in &module.generated {
+            for item in fs::read_dir(dir)? {
+                let item = item?;
+                if item.file_name().to_string_lossy().ends_with(".gen.cpp") {
+                    generated.insert(item.path());
+                }
+            }
+        }
+        let inline = module
+            .settings
+            .intermediate()?
+            .join("PerModuleInline.gen.cpp");
+        if inline.is_file() {
+            generated.insert(inline);
+        }
+        self.generated += generated.len();
+        if groups.is_empty() && !generated.is_empty() {
+            groups.push(Vec::new());
+        }
+        let count = groups.len();
+        for (i, file) in generated.into_iter().enumerate() {
+            groups[i % count].push(file);
+        }
+        for files in groups {
+            let mut text = format!("// {}\n", cpp.display());
+            for file in files {
+                writeln!(
+                    text,
+                    "#include \"{}\"",
+                    file.to_string_lossy().replace('\\', "/")
+                )?;
+            }
+            let unit = write_content(self.output, "cpp", &text)?;
+            self.entry(module, &cpp, unit);
+            self.units += 1;
+        }
+        Ok(())
     }
 }
 
@@ -194,52 +196,84 @@ fn write_content(dir: &Path, extension: &str, text: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     #[test]
-    fn group_only_matching_sources_and_keep_real_commands() -> Result<()> {
-        let project = tempfile::tempdir()?;
-        let root = project.path();
-        let out = tempfile::tempdir_in(root)?;
-        fs::write(root.join("Shared Options.rsp"), "/c\n/DNAME=\"A B\"")?;
-        let mut commands = Vec::new();
-        for (path, flag) in [
-            ("Source/A.cpp", "/DONE"),
-            ("Source/B.cpp", "/DONE"),
-            ("Plugins/Test/Source/C.cpp", "/DTWO"),
-            ("Intermediate/Generated.cpp", "/DONE"),
-        ] {
-            let file = root.join(path);
-            fs::create_dir_all(file.parent().unwrap())?;
-            fs::write(&file, "")?;
-            let rsp = file.with_extension("rsp");
+    fn uses_ubt_flags_and_indexes_each_input_once() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("Game With Spaces");
+        let engine = Engine {
+            root: temp.path().join("UE"),
+            version: "5.8.4".into(),
+            changelist: 1,
+        };
+        let output = root.join("Intermediate/Zed");
+        let details = output.join("TargetDetails.json");
+        let mut data = json!({"dirToModule": {}, "moduleToCompileSettings": {}});
+        data["dirToModule"][engine.root.display().to_string()] = json!("Engine");
+        fs::create_dir_all(&output)?;
+        let mut expected = BTreeSet::new();
+        for (name, folder) in [("Game", "Source/Game"), ("Tools", "Plugins/P/Source/Tools")] {
+            let source = root.join(folder);
+            let inc = root.join("Intermediate/Inc").join(name);
+            let build = root.join("Intermediate/Build").join(name);
+            for dir in [&source, &inc.join("UHT"), &build] {
+                fs::create_dir_all(dir)?;
+            }
+            for file in [
+                source.join(format!("{name}.cpp")),
+                inc.join(format!("UHT/{name}.gen.cpp")),
+                build.join("PerModuleInline.gen.cpp"),
+            ] {
+                fs::write(&file, "")?;
+                expected.insert(file);
+            }
             fs::write(
-                &rsp,
-                format!(
-                    "@\"Shared Options.rsp\"\n{flag}\n\"{}\"\n/Fo\"{path}.obj\"",
-                    file.display()
-                ),
+                build.join(format!("{name}.Shared.rsp")),
+                format!("/c\n/Z7\n/Ox\n/D{name}\n/I \"ThirdParty/User\"\n/imsvc \"SDK\"\n"),
             )?;
-            commands.push(json!({
-                "directory": root,
-                "file": file,
-                "command": format!("\"clang-cl.exe\" @\"{}\"", rsp.display())
-            }));
+            for dir in [&source, &inc] {
+                data["dirToModule"][dir.display().to_string()] = json!(name);
+            }
+            data["moduleToCompileSettings"][name] = json!({
+                "compilerPath": "clang-cl.exe",
+                "compilerAdditionalArgs": {"cpp": ["/TP", "/std:c++20"], "c": ["/TC"]},
+                "defines": [],
+                "forcedIncludes": ["SharedPCH.Engine.h", build.join(format!("Definitions.{name}.h"))]
+            });
         }
-        commands.push(commands[0].clone());
-        fs::write(root.join(CDB), serde_json::to_vec(&commands)?)?;
-        assert_eq!(publish(root, out.path(), root)?, (4, 3));
-
-        let output = fs::read(out.path().join(CDB))?;
-        let entries: Vec<serde_json::Value> = serde_json::from_slice(&output)?;
-        assert_eq!(entries.len(), 6);
-        for command in &commands {
-            assert!(entries.iter().any(|entry| entry["file"] == command["file"]));
+        fs::write(root.join("Source/Game/Native.c"), "")?;
+        fs::write(&details, data.to_string())?;
+        assert_eq!(publish(&details, &output, &root, &engine)?, (3, 4, 3));
+        let database = fs::read(output.join(CDB))?;
+        let entries: Vec<Value> = serde_json::from_slice(&database)?;
+        assert_eq!(entries.len(), 5);
+        for entry in entries {
+            let path = Path::new(entry["file"].as_str().unwrap());
+            let flags = fs::read_to_string(&entry["arguments"][1].as_str().unwrap()[1..])?;
+            assert!(flags.contains("/I \"ThirdParty/User\"\n/imsvc \"SDK\""));
+            assert!(flags.starts_with("/Ox\n"));
+            if path.ends_with("Native.c") {
+                assert!(flags.contains("/TC\n") && flags.contains("Definitions.c.h"));
+                assert!(!flags.contains("SharedPCH"));
+            } else {
+                assert!(flags.contains("/std:c++20\n/FI\"SharedPCH.Engine.h\"\n/FI"));
+            }
+            if path.starts_with(&output) {
+                let contents = fs::read_to_string(path)?;
+                for line in contents.lines().skip(1) {
+                    let member = Path::new(line.split('"').nth(1).unwrap());
+                    assert!(expected.remove(member));
+                    let module = member.parent().unwrap().file_name().unwrap();
+                    if module != "UHT" {
+                        assert!(flags.contains(&format!("/D{}\n", module.to_string_lossy())));
+                    }
+                }
+            }
         }
-        commands.reverse();
-        fs::write(root.join(CDB), serde_json::to_vec(&commands)?)?;
-        publish(root, out.path(), root)?;
-        assert_eq!(fs::read(out.path().join(CDB))?, output);
+        assert!(expected.is_empty());
+        publish(&details, &output, &root, &engine)?;
+        assert_eq!(database, fs::read(output.join(CDB))?);
         Ok(())
     }
 }

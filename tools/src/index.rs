@@ -1,5 +1,6 @@
 mod clangd;
 mod commands;
+mod model;
 
 use crate::{
     engine::{Engine, INTERMEDIATE},
@@ -38,6 +39,7 @@ pub fn generated_root(engine: &Engine, project: &Path) -> PathBuf {
         &engine.root,
         &engine.version,
         engine.changelist,
+        "TargetDetails",
         PROJECT_SOURCES,
     )
         .hash(&mut key);
@@ -76,27 +78,32 @@ impl Database {
         let start = Instant::now();
         fs::create_dir_all(&self.dir)?;
         let stage = tempfile::tempdir_in(&self.dir)?;
-        let root = project.parent().unwrap();
+        let details = stage.path().join("TargetDetails.json");
         println!("LLVM {} at {}", llvm.version, llvm.root.display());
+        // GenerateClangDatabase forces -NoPCH, dropping headers required by
+        // real UE modules. TargetDetails exports UBT's actual IDE environment.
         engine.ubt(
             &[
-                "-Mode=GenerateClangDatabase".into(),
-                target.into(),
-                "Win64".into(),
-                config.into(),
+                "-Mode=Query".into(),
+                "-Query=TargetDetails".into(),
+                format!("-Target={target}"),
+                "-Platform=Win64".into(),
+                format!("-Configuration={config}"),
                 format!("-Project={}", project.display()),
-                format!("-OutputDir={}", stage.path().display()),
+                format!("-OutputPath={}", details.display()),
+                format!("-LogDirectory={}", self.dir.display()),
                 "-Compiler=Clang".into(),
                 format!("-CompilerVersion={}", llvm.version),
-                format!("-Include={}/...", root.display()),
+                "-NoVFS".into(),
             ],
             Some(&llvm.root),
         )?;
         let ubt = start.elapsed();
         let publish = Instant::now();
-        let (files, units) = commands::publish(stage.path(), &self.dir, root)?;
+        let (files, generated, units) =
+            commands::publish(&details, &self.dir, project.parent().unwrap(), engine)?;
         println!(
-            "{files} compile commands, {units} background translation units. UBT {:.2}s, database {:.2}s.",
+            "{files} source commands, {generated} generated files, {units} background translation units. UBT {:.2}s, database {:.2}s.",
             ubt.as_secs_f64(),
             publish.elapsed().as_secs_f64()
         );
