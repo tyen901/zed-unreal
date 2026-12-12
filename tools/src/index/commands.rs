@@ -105,6 +105,7 @@ impl Publisher<'_> {
             return Ok(());
         }
 
+        let mut generated = module.reflection(&sources)?;
         let flags = |language| {
             let args = module.settings.response(language)?;
             write_content(self.output, "rsp", &args)
@@ -140,15 +141,6 @@ impl Publisher<'_> {
 
         // Use the same module flags for UHT output. Spread generated code
         // across the existing jobs so it does not need a second header parse.
-        let mut generated = BTreeSet::new();
-        for dir in &module.generated {
-            for item in fs::read_dir(dir)? {
-                let item = item?;
-                if item.file_name().to_string_lossy().ends_with(".gen.cpp") {
-                    generated.insert(item.path());
-                }
-            }
-        }
         let inline = module
             .settings
             .intermediate()?
@@ -222,11 +214,24 @@ mod tests {
             }
             for file in [
                 source.join(format!("{name}.cpp")),
-                inc.join(format!("UHT/{name}.gen.cpp")),
+                inc.join(format!("UHT/{name}.init.gen.cpp")),
                 build.join("PerModuleInline.gen.cpp"),
             ] {
                 fs::write(&file, "")?;
                 expected.insert(file);
+            }
+            fs::write(inc.join("UHT/Inline.gen.cpp"), "")?;
+            if name == "Game" {
+                // The IDE target has a native unity map.
+                fs::write(
+                    build.join("LiveCodingInfo.json"),
+                    r#"{"RemapUnityFiles":{"Module.Game.gen.cpp.obj":["Game.init.gen.cpp.obj"]}}"#,
+                )?;
+            } else {
+                fs::write(
+                    source.join("Tools.cpp"),
+                    "#include UE_INLINE_GENERATED_CPP_BY_NAME(Inline)\n",
+                )?;
             }
             fs::write(
                 build.join(format!("{name}.Shared.rsp")),
