@@ -101,13 +101,20 @@ fn settings(path: &Path, clangd: &Path) -> Result<()> {
         let args = binary
             .array_value_or_create("arguments")
             .context("clangd arguments must be an array")?;
-        if !args
+        // clangd schedules each open file separately from its lower-priority
+        // background queue. Keep the reusable preambles for those files in RAM.
+        let configured: Vec<_> = args
             .elements()
             .into_iter()
             .filter_map(|arg| arg.as_string_lit()?.decoded_value().ok())
-            .any(|arg| arg.split('=').next() == Some("--background-index-priority"))
-        {
-            args.append("--background-index-priority=normal".into());
+            .collect();
+        for (option, value) in [("pch-storage", "memory"), ("clang-tidy", "false")] {
+            if !configured
+                .iter()
+                .any(|arg| arg.trim_start_matches('-').split('=').next() == Some(option))
+            {
+                args.append(format!("--{option}={value}").into());
+            }
         }
         Ok(())
     })
@@ -221,6 +228,33 @@ pub fn configure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_files_use_native_preambles_and_respect_user_options() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("settings.json");
+        let clangd = Path::new("C:/LLVM/bin/clangd.exe");
+        settings(&path, clangd)?;
+        let defaults: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(
+            defaults["lsp"]["clangd"]["binary"]["arguments"],
+            serde_json::json!(["--pch-storage=memory", "--clang-tidy=false"])
+        );
+        fs::write(
+            &path,
+            r#"{"lsp":{"clangd":{"binary":{"arguments":["-pch-storage=disk","--clang-tidy","-j=4"]}}}}"#,
+        )?;
+        settings(&path, clangd)?;
+        let updated = fs::read(&path)?;
+        settings(&path, clangd)?;
+        assert_eq!(updated, fs::read(&path)?);
+        let custom: serde_json::Value = serde_json::from_slice(&updated)?;
+        assert_eq!(
+            custom["lsp"]["clangd"]["binary"]["arguments"],
+            serde_json::json!(["-pch-storage=disk", "--clang-tidy", "-j=4"])
+        );
+        Ok(())
+    }
 
     #[test]
     fn updating_owned_jsonc_keeps_user_fields_and_comments() {

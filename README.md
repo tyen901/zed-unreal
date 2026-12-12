@@ -12,6 +12,10 @@ Install the engine's preferred Windows LLVM release. For UE 5.8, use [LLVM 20.1.
 
 ## C++ navigation
 
+Zed sends open tabs straight to [clangd's dynamic index](https://clangd.llvm.org/design/indexing). They can resolve symbols in the open files and their includes while the rest of the project indexes at lower priority. Use **editor: switch source header** to jump to a matching file immediately. Full workspace references become available as the background queue finishes.
+
+New setups keep the parsed includes for open files in memory and run clang-tidy on demand. To trade memory for disk space, set `--pch-storage=disk` in `lsp.clangd.binary.arguments`. Existing choices for preamble storage, linting and thread priority are preserved.
+
 The extension reads `PreferredClangVersions` from the engine's `Engine/Config/Windows/Windows_SDK.json`. It selects that release for UnrealBuildTool's Clang database, Zed's project-local clangd and the lint task. Ordinary Unreal builds keep their configured compiler.
 
 Each source file keeps its own compile command for editing and header lookup. For [background indexing](https://clangd.llvm.org/design/indexing), clangd parses groups of project and plugin sources with identical options together. This shares the work of parsing Unreal headers. Generated files keep their separate commands. As with a unity build, file-local macros or duplicate names can affect a group's index. An existing project or `build/` compilation database takes precedence and stays untouched.
