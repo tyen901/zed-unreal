@@ -1,7 +1,8 @@
 use super::{
     CDB, PROJECT_SOURCES,
     inputs::Inputs,
-    model::{Module, TargetDetails},
+    model::{CompileSettings, Module, TargetDetails},
+    preamble,
 };
 use crate::engine::Engine;
 use anyhow::{Result, ensure};
@@ -23,7 +24,7 @@ const UNITY_BYTES: u64 = 384 * 1024;
 struct Entry {
     file: PathBuf,
     directory: PathBuf,
-    arguments: [String; 3],
+    arguments: Vec<String>,
 }
 
 struct Publisher<'a> {
@@ -32,6 +33,7 @@ struct Publisher<'a> {
     engine: &'a Path,
     sources: Regex,
     entries: Vec<Entry>,
+    preambles: HashMap<PathBuf, String>,
     authored: usize,
     headers: usize,
     generated: usize,
@@ -74,6 +76,7 @@ pub(super) fn publish(
         engine: &engine.root.join("Engine"),
         sources: Regex::new(&format!("(?i)^{PROJECT_SOURCES}$"))?,
         entries: Vec::new(),
+        preambles: HashMap::new(),
         authored: 0,
         headers: 0,
         generated: 0,
@@ -97,16 +100,38 @@ pub(super) fn publish(
 }
 
 impl Publisher<'_> {
-    fn entry(&mut self, module: &Module, response: &Path, file: PathBuf) {
+    fn entry(&mut self, module: &Module, response: &Path, prefix: Option<&str>, file: PathBuf) {
+        let mut arguments = vec![module.settings.compiler_path.display().to_string()];
+        if let Some(prefix) = prefix {
+            arguments.push(prefix.to_owned());
+        }
+        arguments.push(format!("@{}", response.display()));
+        arguments.push(file.display().to_string());
         self.entries.push(Entry {
-            arguments: [
-                module.settings.compiler_path.display().to_string(),
-                format!("@{}", response.display()),
-                file.display().to_string(),
-            ],
+            arguments,
             directory: self.engine.join("Source"),
             file,
         });
+    }
+
+    fn editor_prefix(
+        &mut self,
+        settings: &CompileSettings,
+        header: &Path,
+        response: &Path,
+    ) -> Result<String> {
+        if let Some(prefix) = self.preambles.get(header) {
+            return Ok(prefix.clone());
+        }
+        let prefix = preamble::prepare(
+            self.output,
+            &self.engine.join("Source"),
+            &settings.compiler_path,
+            header,
+            response,
+        )?;
+        self.preambles.insert(header.to_owned(), prefix.clone());
+        Ok(prefix)
     }
 
     fn module(&mut self, module: &Module) -> Result<()> {
@@ -119,11 +144,16 @@ impl Publisher<'_> {
             return Ok(());
         }
 
-        let flags = |language| {
-            let args = module.settings.response(language)?;
-            write_content(self.output, "rsp", &args)
-        };
-        let cpp = flags("cpp")?;
+        let settings = &module.settings;
+        let cpp = write_content(self.output, "rsp", &settings.response("cpp")?)?;
+        // clangd consumes the same UBT flags for both kinds of command. Only
+        // interactive commands import a module. The indexer must enter each
+        // header to record the include graph (clangd IndexAction.cpp).
+        let header = settings.shared_header();
+        let include = header.map(|path| format!("/FI{}", path.display()));
+        let editor = header
+            .map(|path| self.editor_prefix(settings, path, &cpp))
+            .transpose()?;
         let mut c = None;
         let mut groups = Vec::<Vec<PathBuf>>::new();
         let mut bytes = 0;
@@ -136,21 +166,22 @@ impl Publisher<'_> {
                 .replace('\\', "/");
             let is_c = file.extension().is_some_and(|ext| ext == "c");
             if is_c && c.is_none() {
-                c = Some(flags("c")?);
+                c = Some(write_content(self.output, "rsp", &settings.response("c")?)?);
             }
-            if self.sources.is_match(&relative) {
+            let prefix = if self.sources.is_match(&relative) {
                 if groups.is_empty() || bytes >= UNITY_BYTES {
                     groups.push(Vec::new());
                     bytes = 0;
                 }
                 bytes += file.metadata()?.len();
                 groups.last_mut().unwrap().push(file.clone());
+                editor.as_deref()
             } else {
                 self.units += 1;
-            }
-            // clangd uses the standalone command for every opened file and header.
+                if is_c { None } else { include.as_deref() }
+            };
             let response = if is_c { c.as_ref().unwrap() } else { &cpp };
-            self.entry(module, response, file);
+            self.entry(module, response, prefix, file);
         }
 
         // Use the same module flags for UHT output. Spread generated code
@@ -165,7 +196,12 @@ impl Publisher<'_> {
         }
         add_headers(&mut groups, headers);
         for files in groups {
-            let mut text = format!("// {}\n", cpp.display());
+            // The command is part of the batch identity, including its shared header.
+            let mut text = format!(
+                "// {} @{}\n",
+                include.as_deref().unwrap_or_default(),
+                cpp.display()
+            );
             for file in files {
                 writeln!(
                     text,
@@ -174,14 +210,14 @@ impl Publisher<'_> {
                 )?;
             }
             let unit = write_content(self.output, "cpp", &text)?;
-            self.entry(module, &cpp, unit);
+            self.entry(module, &cpp, include.as_deref(), unit);
             self.units += 1;
         }
         Ok(())
     }
 }
 
-fn write_content(dir: &Path, extension: &str, text: &str) -> Result<PathBuf> {
+pub(super) fn write_content(dir: &Path, extension: &str, text: &str) -> Result<PathBuf> {
     let mut hash = DefaultHasher::new();
     text.hash(&mut hash);
     let path = dir.join(format!("{:016x}.{extension}", hash.finish()));

@@ -2,6 +2,7 @@ mod clangd;
 mod commands;
 mod inputs;
 mod model;
+mod preamble;
 
 use crate::{
     engine::{Engine, INTERMEDIATE},

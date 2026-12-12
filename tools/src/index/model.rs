@@ -75,6 +75,17 @@ impl TargetDetails<'_> {
 }
 
 impl CompileSettings {
+    // Only UBT's shared prefix is independent of the current module's
+    // definitions. A private PCH or earlier forced include stays textual.
+    pub fn shared_header(&self) -> Option<&Path> {
+        let path = self.forced_includes.first()?;
+        let name = path.file_name()?.to_str()?;
+        (name.starts_with("SharedPCH.")
+            && path.extension()?.eq_ignore_ascii_case("h")
+            && path.is_absolute())
+        .then_some(path)
+    }
+
     // UEBuildModuleCPP puts Definitions.h (or a private PCH wrapper) and
     // <short module name>.Shared.rsp in the module's intermediate directory.
     pub fn intermediate(&self) -> Result<&Path> {
@@ -110,6 +121,23 @@ impl CompileSettings {
             .lines()
             .chain(extra.iter().map(String::as_str))
         {
+            // Clang stores module dependencies with the supplied spelling.
+            // clangd hashes the canonical file name for each index entry.
+            // UBT's Windows SDK path uses "include" even on an "Include" disk.
+            if let Some(sdk) = flag
+                .strip_prefix("/imsvc \"")
+                .and_then(|s| s.strip_suffix('"'))
+                && Path::new(sdk).is_absolute()
+            {
+                let directory = dunce::canonicalize(sdk)
+                    .with_context(|| format!("Resolving system include directory {sdk}"))?;
+                writeln!(
+                    flags,
+                    "/imsvc \"{}\"",
+                    directory.to_string_lossy().replace('\\', "/")
+                )?;
+                continue;
+            }
             // clangd runs a syntax-only frontend. Omit object and debug output,
             // but keep optimization flags because those affect built-in macros.
             if !matches!(
@@ -131,7 +159,9 @@ impl CompileSettings {
         if language == "c" {
             writeln!(flags, "/FI\"{}\"", dir.join("Definitions.c.h").display())?;
         }
-        for path in &self.forced_includes {
+        // The command line supplies the leading shared header before this response.
+        let start = usize::from(self.shared_header().is_some());
+        for path in &self.forced_includes[start..] {
             if language == "c"
                 && (path.parent() == Some(dir)
                     || path
