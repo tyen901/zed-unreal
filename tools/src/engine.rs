@@ -238,7 +238,7 @@ pub fn query(engine: &Engine, project: &Path) -> Result<Vec<Target>> {
     engine.ubt(&args, None)?;
     let mut targets = read_json::<Targets>(&out)?.targets;
     if targets.is_empty() {
-        // Content-only .uprojects use the engine's targets.
+        // Content-only projects inherit engine targets.
         args.pop();
         args.push("-DontIncludeProgramTargets".into());
         engine.ubt(&args, None)?;

@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// TargetRules.NumIncludedBytesPerUnityCPP in UE 5.8.
+// UE 5.8 TargetRules.NumIncludedBytesPerUnityCPP.
 const UNITY_BYTES: u64 = 384 * 1024;
 
 #[derive(Serialize)]
@@ -41,8 +41,6 @@ struct Publisher<'a> {
 }
 
 fn add_headers(groups: &mut [Vec<PathBuf>], headers: BTreeSet<PathBuf>) {
-    // Include a header after its implementation so normal include guards
-    // can skip it. Unreferenced headers share the first job in their module.
     let mut owners = HashMap::new();
     for (index, files) in groups.iter().enumerate() {
         for file in files {
@@ -87,8 +85,7 @@ pub(super) fn publish(
     }
     ensure!(db.authored > 0, "UBT reported no project C++ sources");
 
-    // Publish only after all referenced files exist. Do not wake clangd's
-    // database watcher when the model is unchanged.
+    // Rewriting an unchanged database restarts background indexing.
     let path = dir.join(CDB);
     let data = serde_json::to_vec(&db.entries)?;
     if fs::read(&path).ok().as_deref() != Some(data.as_slice()) {
@@ -146,9 +143,7 @@ impl Publisher<'_> {
 
         let settings = &module.settings;
         let cpp = write_content(self.output, "rsp", &settings.response("cpp")?)?;
-        // clangd consumes the same UBT flags for both kinds of command. Only
-        // interactive commands import a module. The indexer must enter each
-        // header to record the include graph (clangd IndexAction.cpp).
+        // clangd's background index needs textual includes to record dependencies.
         let header = settings.shared_header();
         let include = header.map(|path| format!("/FI{}", path.display()));
         let editor = header
@@ -184,8 +179,6 @@ impl Publisher<'_> {
             self.entry(module, response, prefix, file);
         }
 
-        // Use the same module flags for UHT output. Spread generated code
-        // across the existing jobs so it does not need a second header parse.
         self.generated += generated.len();
         if groups.is_empty() && (!generated.is_empty() || !headers.is_empty()) {
             groups.push(Vec::new());
@@ -196,7 +189,6 @@ impl Publisher<'_> {
         }
         add_headers(&mut groups, headers);
         for files in groups {
-            // The command is part of the batch identity, including its shared header.
             let mut text = format!(
                 "// {} @{}\n",
                 include.as_deref().unwrap_or_default(),
@@ -272,7 +264,6 @@ mod tests {
             fs::create_dir_all(build.join("H/0"))?;
             fs::write(build.join("H/0/Unpaired.h.cpp"), "")?;
             if name == "Game" {
-                // The IDE target has a native unity map.
                 fs::write(
                     build.join("LiveCodingInfo.json"),
                     r#"{"RemapUnityFiles":{"Module.Game.gen.cpp.obj":["Game.init.gen.cpp.obj"]}}"#,

@@ -52,7 +52,6 @@ fn ready(project: &Path, args: &Args) -> bool {
 }
 
 fn configure(connection: &Connection, project: &Path, root: &Path, args: &Args) -> Result<()> {
-    // The descriptor server's stdout belongs exclusively to the LSP transport.
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("configure")

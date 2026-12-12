@@ -20,7 +20,6 @@ use std::{
 };
 
 const CDB: &str = "compile_commands.json";
-// clangd PathMatch uses full, project-relative paths with forward slashes.
 const PROJECT_SOURCES: &str = r"(Source/.*|Plugins/.*/Source/.*)\.cpp";
 
 pub struct Database {
@@ -83,8 +82,7 @@ impl Database {
         let stage = tempfile::tempdir_in(&self.dir)?;
         let details = stage.path().join("TargetDetails.json");
         println!("LLVM {} at {}", llvm.version, llvm.root.display());
-        // GenerateClangDatabase forces -NoPCH, dropping headers required by
-        // real UE modules. TargetDetails exports UBT's actual IDE environment.
+        // GenerateClangDatabase forces -NoPCH and drops required headers.
         engine.ubt(
             &[
                 "-Mode=Query".into(),
@@ -123,7 +121,6 @@ struct FirstCommand {
     arguments: Option<Vec<String>>,
 }
 
-// Parse only one command to reject missing, empty, or clearly stale data without reading the index.
 pub fn database_available(folder: &Path) -> bool {
     let Ok(file) = File::open(folder.join(CDB)) else {
         return false;

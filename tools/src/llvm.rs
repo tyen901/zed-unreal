@@ -14,8 +14,7 @@ struct WindowsSdk {
     preferred: Vec<String>,
 }
 
-// MicrosoftPlatformSDK.GetLatestPreferredVersion takes the largest minimum
-// among the engine's preferred version ranges. The Windows SDK owns this choice.
+// Match MicrosoftPlatformSDK.GetLatestPreferredVersion.
 fn preferred_version(sdk: &WindowsSdk) -> Result<Version> {
     sdk.preferred
         .iter()

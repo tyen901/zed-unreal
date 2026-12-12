@@ -50,7 +50,7 @@ struct Args {
 fn workspace_root(requested: Option<&Path>, project: &Path) -> Result<PathBuf> {
     let folder = project.parent().unwrap();
     let root = dunce::canonicalize(requested.unwrap_or(folder))?;
-    // An explicitly opened descriptor can be a single-file Zed worktree.
+    // Zed can open a single file as a worktree.
     let root = if root == project {
         folder.to_owned()
     } else {

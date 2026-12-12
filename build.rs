@@ -9,7 +9,6 @@ fn main() {
 fn build_windows_companion() {
     use std::{env, path::Path, process::Command};
 
-    // Zed's normal dev-extension build owns both components. No native build on project open.
     for path in ["tools/Cargo.toml", "tools/Cargo.lock", "tools/src"] {
         println!("cargo:rerun-if-changed={path}");
     }

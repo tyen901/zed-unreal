@@ -29,7 +29,6 @@ fn edit(path: &Path, default: &str, apply: impl FnOnce(&CstRootNode) -> Result<(
     Ok(())
 }
 
-// Update only the keys owned by the extension. In particular, keep user env and shell options.
 fn set(object: &CstObject, key: &str, value: Value) {
     match (object.get(key), value) {
         (Some(prop), Value::Object(fields)) => {
@@ -101,8 +100,6 @@ fn settings(path: &Path, clangd: &Path) -> Result<()> {
         let args = binary
             .array_value_or_create("arguments")
             .context("clangd arguments must be an array")?;
-        // clangd schedules each open file separately from its lower-priority
-        // background queue. Keep the reusable preambles for those files in RAM.
         let configured: Vec<_> = args
             .elements()
             .into_iter()

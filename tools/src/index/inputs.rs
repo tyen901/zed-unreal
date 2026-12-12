@@ -43,8 +43,7 @@ impl Inputs {
             return Ok(files);
         }
 
-        // -IncludeHeaders writes H/<directory index>/<header>.cpp only for
-        // headers UBT considers independently compilable for this platform.
+        // UBT emits H/<index>/<header>.cpp only for standalone headers.
         let intermediate = module.settings.intermediate()?;
         let dir = intermediate.join("H");
         let mut eligible = HashSet::new();
@@ -89,8 +88,7 @@ impl Module {
             return Ok(generated);
         }
 
-        // UEBuildModuleCPP removes inlined reflection code before writing
-        // the unity map. The module initializer identifies a UHT unity group.
+        // UBT excludes inline reflection code from the unity map.
         let map = self.settings.intermediate()?.join("LiveCodingInfo.json");
         if map.is_file() {
             let info: LiveCodingInfo = read_json(&map)?;
@@ -110,8 +108,7 @@ impl Module {
             }
         }
 
-        // Shipping and Test omit the map. Match the include directive used
-        // by SourceFileMetadataCache without doing another directory walk.
+        // Shipping and Test omit the unity map.
         let inline =
             Regex::new(r"(?m)^\s*#\s*include\s*UE_INLINE_GENERATED_CPP_BY_NAME\(([^)\r\n]+)\)")?;
         for file in sources {

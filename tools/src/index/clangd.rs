@@ -11,8 +11,7 @@ const DATABASE: &str = "# Zed Unreal: use UnrealBuildTool's model for this proje
 CompileFlags:
   CompilationDatabase: ";
 
-// clangd would otherwise parse a synthetic translation unit containing the
-// entire STL and the forced Unreal header on every language server start.
+// The standalone STL pass would reparse Unreal's forced headers on startup.
 const STANDARD_LIBRARY: &str = "# Zed Unreal: index standard headers through project includes
 Index:
   StandardLibrary: false
@@ -31,7 +30,6 @@ Index:
     )
 });
 
-// Replace only a complete section we wrote. Keep every user fragment byte-for-byte.
 fn section(config: &str) -> Option<(Range<usize>, &str)> {
     let (before, after) = config
         .split_once(DATABASE)

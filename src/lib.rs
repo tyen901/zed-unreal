@@ -18,7 +18,7 @@ impl zed::Extension for UnrealExtension {
             return Err("Unreal workspace tools require Windows".into());
         }
 
-        // The host sets PWD to this extension's work directory in the actual Zed profile.
+        // Zed sets PWD to extensions/work/<id> in the active profile.
         let work = std::env::var("PWD").map_err(|error| error.to_string())?;
         let work = Path::new(&work);
         let extensions = work

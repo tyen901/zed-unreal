@@ -8,8 +8,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// UBT's QueryMode exports every engine module. Only decode compiler settings
-// for directories owned by this project, including enabled project plugins.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TargetDetails<'a> {
@@ -75,8 +73,7 @@ impl TargetDetails<'_> {
 }
 
 impl CompileSettings {
-    // Only UBT's shared prefix is independent of the current module's
-    // definitions. A private PCH or earlier forced include stays textual.
+    // Only a leading shared header is independent of module definitions.
     pub fn shared_header(&self) -> Option<&Path> {
         let path = self.forced_includes.first()?;
         let name = path.file_name()?.to_str()?;
@@ -86,8 +83,6 @@ impl CompileSettings {
         .then_some(path)
     }
 
-    // UEBuildModuleCPP puts Definitions.h (or a private PCH wrapper) and
-    // <short module name>.Shared.rsp in the module's intermediate directory.
     pub fn intermediate(&self) -> Result<&Path> {
         self.forced_includes
             .iter()
@@ -103,9 +98,7 @@ impl CompileSettings {
     }
 
     pub fn response(&self, language: &str) -> Result<String> {
-        // QueryMode flattens the SDK and user include paths. Use VCToolChain's
-        // own response instead, preserving /I vs /imsvc and the search order.
-        // Snapshot it so an MSVC game build cannot change clangd's arguments.
+        // QueryMode loses the distinction between /I and /imsvc.
         let dir = self.intermediate()?;
         let short = dir.file_name().context("Missing UBT module name")?;
         let path = dir.join(format!("{}.Shared.rsp", short.to_string_lossy()));
@@ -121,9 +114,7 @@ impl CompileSettings {
             .lines()
             .chain(extra.iter().map(String::as_str))
         {
-            // Clang stores module dependencies with the supplied spelling.
-            // clangd hashes the canonical file name for each index entry.
-            // UBT's Windows SDK path uses "include" even on an "Include" disk.
+            // SDK path casing must match clangd's dependency hashes.
             if let Some(sdk) = flag
                 .strip_prefix("/imsvc \"")
                 .and_then(|s| s.strip_suffix('"'))
@@ -138,8 +129,6 @@ impl CompileSettings {
                 )?;
                 continue;
             }
-            // clangd runs a syntax-only frontend. Omit object and debug output,
-            // but keep optimization flags because those affect built-in macros.
             if !matches!(
                 flag,
                 "/c" | "-Z7"
@@ -155,11 +144,10 @@ impl CompileSettings {
         for define in &self.defines {
             writeln!(flags, "/D\"{}\"", define.replace('"', "\\\""))?;
         }
-        // UBT gives C files their own definitions without a C++ preamble.
         if language == "c" {
             writeln!(flags, "/FI\"{}\"", dir.join("Definitions.c.h").display())?;
         }
-        // The command line supplies the leading shared header before this response.
+        // The command prefix supplies the shared header.
         let start = usize::from(self.shared_header().is_some());
         for path in &self.forced_includes[start..] {
             if language == "c"

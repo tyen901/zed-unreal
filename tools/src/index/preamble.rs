@@ -11,8 +11,7 @@ fn portable(path: &Path) -> String {
 }
 
 fn module_flags(dir: &Path, header: &Path) -> Result<String> {
-    // A module exports its final macros. Do not export the reflection ID
-    // of the last engine header into the open file.
+    // A module would export the last engine header's reflection ID.
     let wrapper = write_content(
         dir,
         "h",
@@ -39,8 +38,7 @@ fn module_flags(dir: &Path, header: &Path) -> Result<String> {
     Ok(format!("@{}", write_content(dir, "rsp", &flags)?.display()))
 }
 
-// clangd strips /Yu. Ask Clang to cache UBT's shared header as a module.
-// Clang owns the option hashes, locking and dependency validation.
+// clangd strips /Yu, so cache the shared header as a Clang module.
 pub(super) fn prepare(
     dir: &Path,
     cwd: &Path,
@@ -51,8 +49,7 @@ pub(super) fn prepare(
     let start = Instant::now();
     let prefix = module_flags(dir, header)?;
 
-    // Use clangd's preamble options (Compiler.cpp and Preamble.cpp).
-    // Empty stdin imports the prefix without compiling a project source.
+    // Match clangd's preamble flags so it can reuse the module.
     let output = Command::new(compiler)
         .current_dir(cwd)
         .arg(&prefix)
