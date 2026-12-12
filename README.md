@@ -23,6 +23,6 @@ For unoptimized game code, set `ZED_UNREAL_CONFIG=DebugGame` before starting Zed
 
 Open a C++ file to start clangd. **Generate** prepares shared headers once. Open files reuse them while clangd indexes the project in the background.
 
-After upgrading or changing targets, build rules or source files, run **Unreal: Refresh C++ index** beside `FileVersion` in the `.uproject`. Restart clangd if C++ files were open.
+After upgrading, open the `.uproject` and choose **Generate**. Each release builds a fresh cache under `Intermediate/Zed/<version>`. Restart clangd if C++ files were open.
 
-Generated files live in `Intermediate/Zed`. An existing `compile_commands.json` in the project root or `build/` takes precedence. Use **Lint current C++ file** for clang-tidy.
+After changing targets, build rules or source files, run **Unreal: Refresh C++ index** beside `FileVersion`. An existing `compile_commands.json` in the project root or `build/` takes precedence. Use **Lint current C++ file** for clang-tidy.
