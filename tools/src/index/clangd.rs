@@ -1,108 +1,58 @@
 use super::{Database, PROJECT_SOURCES};
 use anyhow::Result;
-use std::{
-    fs,
-    ops::Range,
-    path::{Path, PathBuf},
-    sync::LazyLock,
-};
+use std::{fs, path::Path};
 
-const DATABASE: &str = "# Zed Unreal: use UnrealBuildTool's model for this project
-CompileFlags:
-  CompilationDatabase: ";
+const MARKER: &str = "# Zed Unreal";
+const PROJECT_FLAGS: &str = "CompileFlags:\n  Add: [-DZED_UNREAL_PCH]\n";
 
-// The standalone STL pass would reparse Unreal's forced headers on startup.
-const STANDARD_LIBRARY: &str = "# Zed Unreal: index standard headers through project includes
-Index:
-  StandardLibrary: false
----
-";
-
-static BACKGROUND: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "# Zed Unreal: index project and plugin sources through their unity commands
-If:
-  PathMatch: '{PROJECT_SOURCES}'
-Index:
-  Background: Skip
----
-"
-    )
-});
-
-fn section(config: &str) -> Option<(Range<usize>, &str)> {
-    let (before, after) = config
-        .split_once(DATABASE)
-        .or_else(|| config.split_once(&DATABASE.replace('\n', "\r\n")))?;
-    let line = after.split_inclusive('\n').next()?;
-    let before = before
-        .strip_suffix(STANDARD_LIBRARY)
-        .or_else(|| before.strip_suffix(&STANDARD_LIBRARY.replace('\n', "\r\n")))
-        .unwrap_or(before);
-    let start = before
-        .strip_suffix(BACKGROUND.as_str())
-        .or_else(|| before.strip_suffix(&BACKGROUND.replace('\n', "\r\n")))
-        .unwrap_or(before)
-        .len();
-    let end = config.len() - after.len() + line.len();
-    Some((start..end, line.trim_end()))
-}
-
-pub fn configured_database(project: &Path) -> Option<PathBuf> {
-    let folder = project.parent()?;
-    let text = fs::read_to_string(folder.join(".clangd")).ok()?;
-    Some(folder.join(section(&text)?.1))
+fn user_config(text: &str) -> String {
+    let mut user = String::new();
+    let mut generated = false;
+    let mut start = true;
+    for line in text.split_inclusive('\n') {
+        if start {
+            generated = line.trim_end() == MARKER;
+        }
+        if !generated {
+            user.push_str(line);
+        }
+        start = line.trim_end() == "---";
+    }
+    user
 }
 
 impl Database {
     pub(super) fn configure(&self, folder: &Path) -> Result<()> {
         let path = folder.join(".clangd");
-        let mut config = match fs::read_to_string(&path) {
+        let original = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error.into()),
         };
-        let relative = self
-            .dir
-            .strip_prefix(folder)?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let directory = if relative.is_empty() { "." } else { &relative };
-        let background = if self.generated {
-            BACKGROUND.as_str()
-        } else {
-            ""
-        };
-        let managed = section(&config).map(|(range, _)| range);
-        let user_preference = config.match_indices("StandardLibrary:").any(|(offset, _)| {
-            managed
-                .as_ref()
-                .is_none_or(|range| !range.contains(&offset))
-        });
-        let standard_library = if self.generated && !user_preference {
-            STANDARD_LIBRARY
-        } else {
-            ""
-        };
-        let desired = format!("{background}{standard_library}{DATABASE}{directory}\n");
-        if let Some(range) = managed {
-            if &config[range.clone()] == desired.as_str() {
-                return Ok(());
-            }
-            config.replace_range(range, &desired);
-        } else {
-            if self.dir == folder {
-                return Ok(());
-            }
+        let mut config = user_config(&original);
+        if self.generated {
+            // The standalone STL pass would reparse Unreal's forced headers on startup.
+            let standard_library = if config.contains("StandardLibrary:") {
+                ""
+            } else {
+                "Index:\n  StandardLibrary: false\n"
+            };
             if !config.is_empty() {
                 if !config.ends_with('\n') {
                     config.push('\n');
                 }
-                config.push_str("---\n");
+                if !config.trim_end().ends_with("---") {
+                    config.push_str("---\n");
+                }
             }
-            config.push_str(&desired);
+            config = format!(
+                "{config}{MARKER}\n{PROJECT_FLAGS}{standard_library}---\n\
+                 {MARKER}\nIf:\n  PathMatch: '{PROJECT_SOURCES}'\nIndex:\n  Background: Skip\n"
+            );
         }
-        fs::write(path, config)?;
+        if config != original {
+            fs::write(path, config)?;
+        }
         Ok(())
     }
 }
@@ -128,9 +78,11 @@ mod tests {
         db.configure(folder)?;
         let original = fs::read_to_string(&file)?;
         assert!(original.contains("StandardLibrary: false"));
+        assert!(original.contains(PROJECT_FLAGS));
+        assert!(!original.contains("CompilationDatabase:"));
         db.configure(folder)?;
         assert_eq!(original, fs::read_to_string(&file)?);
-        let user = "Index:\r\n  StandardLibrary: true\r\n---\r\n";
+        let user = "# Zed Unreal custom settings\r\nIndex:\r\n  StandardLibrary: true\r\n---\r\n";
         fs::write(&file, format!("{user}{}", original.replace('\n', "\r\n")))?;
         db.configure(folder)?;
         let updated = fs::read_to_string(&file)?;
@@ -140,10 +92,7 @@ mod tests {
         db.generated = false;
         db.dir = folder.join("build");
         db.configure(folder)?;
-        assert_eq!(
-            fs::read_to_string(&file)?,
-            format!("{user}{DATABASE}build\n")
-        );
+        assert_eq!(fs::read_to_string(&file)?, user);
         Ok(())
     }
 }

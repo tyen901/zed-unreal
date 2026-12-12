@@ -8,9 +8,14 @@ use jsonc_parser::{
     cst::{CstInputValue as Value, CstObject, CstRootNode},
     json,
 };
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 const PROJECT_COMMAND: &str = "& $env:ZED_UNREAL_TOOL $env:ZED_UNREAL_ACTION; exit $LASTEXITCODE";
+const DATABASE_ARG: &str = "--compile-commands-dir=";
 
 fn edit(path: &Path, default: &str, apply: impl FnOnce(&CstRootNode) -> Result<()>) -> Result<()> {
     let original = match fs::read_to_string(path) {
@@ -74,7 +79,19 @@ fn entries(path: &Path, project: &str, mut wanted: BTreeMap<String, Value>) -> R
     })
 }
 
-fn settings(path: &Path, clangd: &Path) -> Result<()> {
+pub fn configured_database(root: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(root.join(".zed/settings.json")).ok()?;
+    let settings = CstRootNode::parse(&text, &ParseOptions::default())
+        .ok()?
+        .to_serde_value()?;
+    let args = settings["lsp"]["clangd"]["binary"]["arguments"].as_array()?;
+    args.iter().find_map(|arg| {
+        let path = arg.as_str()?.strip_prefix(DATABASE_ARG)?;
+        Some(root.join(path))
+    })
+}
+
+fn settings(path: &Path, clangd: &Path, db: &Path) -> Result<()> {
     edit(path, "{}\n", |doc| {
         let object = doc
             .object_value()
@@ -100,11 +117,35 @@ fn settings(path: &Path, clangd: &Path) -> Result<()> {
         let args = binary
             .array_value_or_create("arguments")
             .context("clangd arguments must be an array")?;
-        let configured: Vec<_> = args
-            .elements()
-            .into_iter()
-            .filter_map(|arg| arg.as_string_lit()?.decoded_value().ok())
-            .collect();
+        // Engine headers sit outside the project .clangd search path.
+        let database = format!("{DATABASE_ARG}{}", db.display());
+        let mut installed = false;
+        let mut configured = Vec::new();
+        let mut skip_value = false;
+        for arg in args.elements() {
+            let Some(lit) = arg.as_string_lit() else {
+                continue;
+            };
+            let value = lit.decoded_value()?;
+            if std::mem::take(&mut skip_value) && !value.starts_with('-') {
+                lit.remove();
+            } else if value.trim_start_matches('-').split('=').next()
+                == Some("compile-commands-dir")
+            {
+                skip_value = !value.contains('=');
+                if installed {
+                    lit.remove();
+                } else if value != database {
+                    lit.replace_with(database.clone().into());
+                }
+                installed = true;
+            } else {
+                configured.push(value);
+            }
+        }
+        if !installed {
+            args.append(database.into());
+        }
         for (option, value) in [("pch-storage", "memory"), ("clang-tidy", "false")] {
             if !configured
                 .iter()
@@ -222,7 +263,11 @@ pub fn configure(
         &relative,
         BTreeMap::from([(label, debug)]),
     )?;
-    settings(&directory.join("settings.json"), &db.llvm.bin("clangd.exe"))
+    settings(
+        &directory.join("settings.json"),
+        &db.llvm.bin("clangd.exe"),
+        &db.dir,
+    )
 }
 
 #[cfg(test)]
@@ -232,26 +277,30 @@ mod tests {
     #[test]
     fn open_files_use_native_preambles_and_respect_user_options() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let path = temp.path().join("settings.json");
+        let path = temp.path().join(".zed/settings.json");
+        fs::create_dir(path.parent().unwrap())?;
         let clangd = Path::new("C:/LLVM/bin/clangd.exe");
-        settings(&path, clangd)?;
+        let db = temp.path().join("Project With Spaces");
+        let arg = format!("--compile-commands-dir={}", db.display());
+        settings(&path, clangd, &db)?;
+        assert_eq!(configured_database(temp.path()), Some(db.clone()));
         let defaults: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(
             defaults["lsp"]["clangd"]["binary"]["arguments"],
-            serde_json::json!(["--pch-storage=memory", "--clang-tidy=false"])
+            serde_json::json!([arg, "--pch-storage=memory", "--clang-tidy=false"])
         );
         fs::write(
             &path,
-            r#"{"lsp":{"clangd":{"binary":{"arguments":["-pch-storage=disk","--clang-tidy","-j=4"]}}}}"#,
+            r#"{"lsp":{"clangd":{"binary":{"arguments":["-pch-storage=disk","--compile-commands-dir=old","--clang-tidy","-compile-commands-dir","old","-j=4"]}}}}"#,
         )?;
-        settings(&path, clangd)?;
+        settings(&path, clangd, &db)?;
         let updated = fs::read(&path)?;
-        settings(&path, clangd)?;
+        settings(&path, clangd, &db)?;
         assert_eq!(updated, fs::read(&path)?);
         let custom: serde_json::Value = serde_json::from_slice(&updated)?;
         assert_eq!(
             custom["lsp"]["clangd"]["binary"]["arguments"],
-            serde_json::json!(["-pch-storage=disk", "--clang-tidy", "-j=4"])
+            serde_json::json!(["-pch-storage=disk", arg, "--clang-tidy", "-j=4"])
         );
         Ok(())
     }

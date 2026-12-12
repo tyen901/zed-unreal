@@ -33,7 +33,7 @@ struct Publisher<'a> {
     engine: &'a Path,
     sources: Regex,
     entries: Vec<Entry>,
-    preambles: HashMap<PathBuf, String>,
+    preambles: HashMap<PathBuf, preamble::Prefix>,
     authored: usize,
     headers: usize,
     generated: usize,
@@ -109,12 +109,12 @@ impl Publisher<'_> {
         });
     }
 
-    fn editor_prefix(
+    fn shared_prefix(
         &mut self,
         settings: &CompileSettings,
         header: &Path,
         response: &Path,
-    ) -> Result<String> {
+    ) -> Result<preamble::Prefix> {
         if let Some(prefix) = self.preambles.get(header) {
             return Ok(prefix.clone());
         }
@@ -142,11 +142,12 @@ impl Publisher<'_> {
         let settings = &module.settings;
         let cpp = write_content(self.output, "rsp", &settings.response("cpp")?)?;
         // clangd's background index needs textual includes to record dependencies.
-        let header = settings.shared_header();
-        let include = header.map(|path| format!("/FI{}", path.display()));
-        let editor = header
-            .map(|path| self.editor_prefix(settings, path, &cpp))
+        let shared = settings
+            .shared_header()
+            .map(|path| self.shared_prefix(settings, path, &cpp))
             .transpose()?;
+        let include = shared.as_ref().map(|flags| flags.background.as_str());
+        let editor = shared.as_ref().map(|flags| flags.editor.as_str());
         let mut c = None;
         let mut groups = Vec::<Vec<PathBuf>>::new();
         let mut bytes = 0;
@@ -168,10 +169,10 @@ impl Publisher<'_> {
                 }
                 bytes += file.metadata()?.len();
                 groups.last_mut().unwrap().push(file.clone());
-                editor.as_deref()
+                editor
             } else {
                 self.units += 1;
-                if is_c { None } else { include.as_deref() }
+                if is_c { None } else { include }
             };
             let response = if is_c { c.as_ref().unwrap() } else { &cpp };
             self.entry(module, response, prefix, file);
@@ -187,11 +188,7 @@ impl Publisher<'_> {
         }
         add_headers(&mut groups, headers);
         for files in groups {
-            let mut text = format!(
-                "// {} @{}\n",
-                include.as_deref().unwrap_or_default(),
-                cpp.display()
-            );
+            let mut text = format!("// {} @{}\n", include.unwrap_or_default(), cpp.display());
             for file in files {
                 writeln!(
                     text,
@@ -200,7 +197,7 @@ impl Publisher<'_> {
                 )?;
             }
             let unit = write_content(self.output, "cpp", &text)?;
-            self.entry(module, &cpp, include.as_deref(), unit);
+            self.entry(module, &cpp, include, unit);
             self.units += 1;
         }
         Ok(())

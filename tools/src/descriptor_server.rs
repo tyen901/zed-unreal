@@ -1,4 +1,4 @@
-use crate::{Args, engine, index, workspace_root};
+use crate::{Args, engine, index, workspace, workspace_root};
 use anyhow::{Context, Result};
 use lsp_server::{Connection, Message, Notification, ReqQueue};
 use lsp_types::{
@@ -18,12 +18,12 @@ use std::{
 const GENERATE: &str = "Generate";
 const DECLINE: &str = "Not now";
 
-fn ready(project: &Path, args: &Args) -> bool {
+fn ready(project: &Path, root: &Path, args: &Args) -> bool {
     let Some(folder) = project.parent() else {
         return false;
     };
-    let Some(path) = index::configured_database(project) else {
-        return index::user_database(folder).is_some();
+    let Some(path) = workspace::configured_database(root) else {
+        return false;
     };
     if path == folder || path == folder.join("build") {
         return index::database_available(&path);
@@ -33,7 +33,7 @@ fn ready(project: &Path, args: &Args) -> bool {
     else {
         return false;
     };
-    let root = index::generated_root(&engine, project);
+    let root = engine.cache_dir(project);
     let Ok(variant) = path.strip_prefix(root) else {
         return false;
     };
@@ -156,12 +156,12 @@ pub fn serve(args: &Args) -> Result<()> {
                 let Ok(project) = engine::descriptor(&path) else {
                     continue;
                 };
-                if !seen.insert(project.clone()) || ready(&project, args) {
-                    continue;
-                }
                 let Ok(root) = workspace_root(args.workspace.as_deref(), &project) else {
                     continue;
                 };
+                if !seen.insert(project.clone()) || ready(&project, &root, args) {
+                    continue;
+                }
                 let request = requests.outgoing.register(
                     ShowMessageRequest::METHOD.into(),
                     ShowMessageRequestParams {

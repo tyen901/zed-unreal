@@ -5,16 +5,14 @@ mod model;
 mod preamble;
 
 use crate::{
-    engine::{Engine, INTERMEDIATE, read_json},
+    engine::{Engine, read_json},
     llvm::Llvm,
 };
 use anyhow::Result;
-pub use clangd::configured_database;
 pub use model::LaunchSettings;
 use serde::Deserialize;
 use std::{
     fs::{self, File},
-    hash::{DefaultHasher, Hash, Hasher},
     io::{BufReader, Read},
     path::{Path, PathBuf},
     time::Instant,
@@ -29,28 +27,10 @@ pub struct Database {
     generated: bool,
 }
 
-pub fn user_database(folder: &Path) -> Option<PathBuf> {
+fn user_database(folder: &Path) -> Option<PathBuf> {
     [folder.to_owned(), folder.join("build")]
         .into_iter()
         .find(|dir| database_available(dir))
-}
-
-pub fn generated_root(engine: &Engine, project: &Path) -> PathBuf {
-    let mut key = DefaultHasher::new();
-    (
-        &engine.root,
-        &engine.version,
-        engine.changelist,
-        project,
-        "TargetDetails",
-        PROJECT_SOURCES,
-    )
-        .hash(&mut key);
-    project
-        .parent()
-        .unwrap()
-        .join(INTERMEDIATE)
-        .join(format!("{:016x}", key.finish()))
 }
 
 impl Database {
@@ -62,7 +42,7 @@ impl Database {
         refresh: bool,
     ) -> Result<(Self, LaunchSettings)> {
         let folder = project.parent().unwrap();
-        let output = generated_root(engine, project).join(target).join(config);
+        let output = engine.cache_dir(project).join(target).join(config);
         let existing = user_database(folder);
         let db = Self {
             llvm: Llvm::resolve(engine)?,

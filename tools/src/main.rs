@@ -82,7 +82,7 @@ fn main() -> Result<()> {
         for module in descriptor.modules {
             println!("module: {} ({})", module.name, module.kind);
         }
-        if let Some(targets) = engine::cached(&project)? {
+        if let Some(targets) = engine::cached(&engine, &project)? {
             for target in targets {
                 println!("target: {} ({})", target.name, target.kind);
             }
@@ -92,7 +92,7 @@ fn main() -> Result<()> {
 
     let config = args.config.as_deref().unwrap_or("Development");
     let refresh = matches!(args.action, Action::Refresh);
-    let targets = if !refresh && let Some(cached) = engine::cached(&project)? {
+    let targets = if !refresh && let Some(cached) = engine::cached(&engine, &project)? {
         cached
     } else {
         query(&engine, &project)?

@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     env, fs,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -52,7 +53,7 @@ struct Installation {
 
 const BUILD_VERSION: &str = "Engine/Build/Build.version";
 const BUILD_SCRIPT: &str = "Engine/Build/BatchFiles/Build.bat";
-pub const INTERMEDIATE: &str = "Intermediate/Zed";
+const INTERMEDIATE: &str = concat!("Intermediate/Zed/", env!("CARGO_PKG_VERSION"));
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let data = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
@@ -172,6 +173,16 @@ impl Descriptor {
 }
 
 impl Engine {
+    pub fn cache_dir(&self, project: &Path) -> PathBuf {
+        let mut key = DefaultHasher::new();
+        (&self.root, &self.version, self.changelist, project).hash(&mut key);
+        project
+            .parent()
+            .unwrap()
+            .join(INTERMEDIATE)
+            .join(format!("{:016x}", key.finish()))
+    }
+
     pub fn ubt(&self, args: &[String], llvm: Option<&Path>) -> Result<()> {
         let build = self.root.join(BUILD_SCRIPT);
         let mut command = Command::new(build);
@@ -204,24 +215,17 @@ struct Targets {
     targets: Vec<Target>,
 }
 
-pub fn cached(project: &Path) -> Result<Option<Vec<Target>>> {
-    let dir = project.parent().unwrap();
-    for path in [
-        dir.join(INTERMEDIATE).join("Targets.json"),
-        dir.join("Intermediate/TargetInfo.json"),
-    ] {
-        if path.is_file() {
-            let list = read_json::<Targets>(&path)?.targets;
-            if !list.is_empty() {
-                return Ok(Some(list));
-            }
-        }
+pub fn cached(engine: &Engine, project: &Path) -> Result<Option<Vec<Target>>> {
+    let path = engine.cache_dir(project).join("Targets.json");
+    if !path.is_file() {
+        return Ok(None);
     }
-    Ok(None)
+    let targets = read_json::<Targets>(&path)?.targets;
+    Ok((!targets.is_empty()).then_some(targets))
 }
 
 pub fn query(engine: &Engine, project: &Path) -> Result<Vec<Target>> {
-    let dir = project.parent().unwrap().join(INTERMEDIATE);
+    let dir = engine.cache_dir(project);
     fs::create_dir_all(&dir)?;
     let out = dir.join("Targets.json");
     let mut args = vec![
