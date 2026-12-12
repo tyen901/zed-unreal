@@ -61,13 +61,11 @@ fn add_headers(groups: &mut [Vec<PathBuf>], headers: BTreeSet<PathBuf>) {
 }
 
 pub(super) fn publish(
-    details: &Path,
+    target: &TargetDetails<'_>,
     dir: &Path,
     root: &Path,
     engine: &Engine,
 ) -> Result<(usize, usize, usize, usize)> {
-    let data = fs::read(details)?;
-    let target: TargetDetails<'_> = serde_json::from_slice(&data)?;
     let mut db = Publisher {
         output: dir,
         project: root,
@@ -236,8 +234,10 @@ mod tests {
             changelist: 1,
         };
         let output = root.join("Intermediate/Zed");
-        let details = output.join("TargetDetails.json");
-        let mut data = json!({"dirToModule": {}, "moduleToCompileSettings": {}});
+        let mut data = json!({
+            "dirToModule": {}, "moduleToCompileSettings": {},
+            "launchSettings": {"binaryPath": "UnrealEditor.exe", "arguments": ["Game.uproject"]}
+        });
         data["dirToModule"][engine.root.display().to_string()] = json!("Engine");
         fs::create_dir_all(&output)?;
         let mut expected = BTreeSet::new();
@@ -289,7 +289,8 @@ mod tests {
             });
         }
         fs::write(root.join("Source/Game/Native.c"), "")?;
-        fs::write(&details, data.to_string())?;
+        let json = data.to_string();
+        let details = serde_json::from_str(&json)?;
         assert_eq!(publish(&details, &output, &root, &engine)?, (3, 2, 4, 3));
         let database = fs::read(output.join(CDB))?;
         let entries: Vec<Value> = serde_json::from_slice(&database)?;

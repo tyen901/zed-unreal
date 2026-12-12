@@ -13,9 +13,11 @@ Set `UE_ENGINE_ROOT` for an unregistered engine build or `ZED_UNREAL_TARGET` to 
 
 ## Build and debug
 
-- **Ctrl+Shift+R** → **Build <Project>Editor** runs UnrealBuildTool for Win64 Development.
+- Press **Alt+Shift+T** and pick your editor build task, such as **Build OrbitEditor**. The default is Win64 Development.
 - Set a breakpoint in C++, press **F4** and select **Debug Editor**. [Zed](https://zed.dev/docs/debugger#build-tasks) runs the matching build task, then launches the project under CodeLLDB.
 - **Open Unreal Editor** launches without debugging.
+
+For unoptimized game code, set `ZED_UNREAL_CONFIG=DebugGame` before starting Zed and refresh from the `.uproject`.
 
 ## C++ index
 

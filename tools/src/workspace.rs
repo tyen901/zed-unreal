@@ -1,6 +1,6 @@
 use crate::{
-    engine::{Engine, Target},
-    index::Database,
+    engine::Target,
+    index::{Database, LaunchSettings},
 };
 use anyhow::{Context, Result};
 use jsonc_parser::{
@@ -120,9 +120,9 @@ fn settings(path: &Path, clangd: &Path) -> Result<()> {
 pub fn configure(
     root: &Path,
     project: &Path,
-    engine: &Engine,
+    launch: LaunchSettings,
     targets: &[Target],
-    index_target: &str,
+    selected: &Target,
     config: &str,
     db: &Database,
 ) -> Result<()> {
@@ -176,7 +176,7 @@ pub fn configure(
     task(
         "Refresh C++ index",
         PROJECT_COMMAND,
-        companion("refresh", index_target),
+        companion("refresh", &selected.name),
     );
 
     let tidy = db.llvm.bin("clang-tidy.exe").to_string_lossy().into_owned();
@@ -190,27 +190,30 @@ pub fn configure(
             "ZED_UNREAL_FILE": "$ZED_FILE"
         }),
     );
-    let program = engine.editor().to_string_lossy().into_owned();
-    let editor = program.as_str();
-    let descriptor = project.to_string_lossy().into_owned();
-    let absolute_project = descriptor.as_str();
-    task(
-        "Open Unreal Editor",
-        "& $env:ZED_UNREAL_EDITOR $env:ZED_UNREAL_PROJECT",
-        json!({"ZED_UNREAL_EDITOR": editor, "ZED_UNREAL_PROJECT": absolute_project}),
-    );
+    if selected.kind == "Editor" {
+        let program = launch.binary_path.as_str();
+        let descriptor = project.to_string_lossy();
+        let absolute_project: &str = &descriptor;
+        task(
+            "Open Unreal Editor",
+            "& $env:ZED_UNREAL_EDITOR $env:ZED_UNREAL_PROJECT",
+            json!({"ZED_UNREAL_EDITOR": program, "ZED_UNREAL_PROJECT": absolute_project}),
+        );
+    }
     entries(&directory.join("tasks.json"), &relative, tasks)?;
 
-    let label = format!("{prefix} Debug Editor");
-    let build = format!("{prefix} Build {index_target}");
+    let label = format!("{prefix} Debug {}", selected.kind);
+    let build = format!("{prefix} Build {}", selected.name);
     let cwd = project.parent().unwrap().to_string_lossy().into_owned();
     let title = label.as_str();
+    let program = launch.binary_path;
+    let args = launch.arguments;
     let debug = json!({
         "label": title,
         "adapter": "CodeLLDB",
         "request": "launch",
         "program": program,
-        "args": [descriptor],
+        "args": args,
         "cwd": cwd,
         "build": build
     });

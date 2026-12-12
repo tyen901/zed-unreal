@@ -5,11 +5,12 @@ mod model;
 mod preamble;
 
 use crate::{
-    engine::{Engine, INTERMEDIATE},
+    engine::{Engine, INTERMEDIATE, read_json},
     llvm::Llvm,
 };
 use anyhow::Result;
 pub use clangd::configured_database;
+pub use model::LaunchSettings;
 use serde::Deserialize;
 use std::{
     fs::{self, File},
@@ -59,57 +60,77 @@ impl Database {
         target: &str,
         config: &str,
         refresh: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, LaunchSettings)> {
         let folder = project.parent().unwrap();
+        let output = generated_root(engine, project).join(target).join(config);
         let existing = user_database(folder);
         let db = Self {
             llvm: Llvm::resolve(engine)?,
             generated: existing.is_none(),
-            dir: existing
-                .unwrap_or_else(|| generated_root(engine, project).join(target).join(config)),
+            dir: existing.unwrap_or_else(|| output.clone()),
         };
-        if db.generated && (refresh || !database_available(&db.dir)) {
-            db.generate(engine, project, target, config)?;
-        }
+        let generate = db.generated && (refresh || !database_available(&db.dir));
+        let path = output.join("Launch.json");
+        let launch = if !generate && !refresh && path.is_file() {
+            read_json(&path)?
+        } else {
+            fs::create_dir_all(&output)?;
+            let launch = db.query(engine, project, target, config, &output, generate)?;
+            fs::write(path, serde_json::to_vec(&launch)?)?;
+            launch
+        };
         db.configure(folder)?;
-        Ok(db)
+        Ok((db, launch))
     }
 
-    fn generate(&self, engine: &Engine, project: &Path, target: &str, config: &str) -> Result<()> {
-        let llvm = &self.llvm;
+    fn query(
+        &self,
+        engine: &Engine,
+        project: &Path,
+        target: &str,
+        config: &str,
+        output: &Path,
+        generate: bool,
+    ) -> Result<LaunchSettings> {
         let start = Instant::now();
-        fs::create_dir_all(&self.dir)?;
-        let stage = tempfile::tempdir_in(&self.dir)?;
+        let stage = tempfile::tempdir_in(output)?;
         let details = stage.path().join("TargetDetails.json");
-        println!("LLVM {} at {}", llvm.version, llvm.root.display());
         // GenerateClangDatabase forces -NoPCH and drops required headers.
-        engine.ubt(
-            &[
-                "-Mode=Query".into(),
-                "-Query=TargetDetails".into(),
-                format!("-Target={target}"),
-                "-Platform=Win64".into(),
-                format!("-Configuration={config}"),
-                format!("-Project={}", project.display()),
-                format!("-OutputPath={}", details.display()),
-                format!("-LogDirectory={}", self.dir.display()),
+        let mut args = vec![
+            "-Mode=Query".into(),
+            "-Query=TargetDetails".into(),
+            format!("-Target={target}"),
+            "-Platform=Win64".into(),
+            format!("-Configuration={config}"),
+            format!("-Project={}", project.display()),
+            format!("-OutputPath={}", details.display()),
+            format!("-LogDirectory={}", output.display()),
+        ];
+        if generate {
+            args.extend([
                 "-Compiler=Clang".into(),
-                format!("-CompilerVersion={}", llvm.version),
+                format!("-CompilerVersion={}", self.llvm.version),
                 "-NoVFS".into(),
                 "-IncludeHeaders".into(),
-            ],
-            Some(&llvm.root),
-        )?;
+            ]);
+        } else {
+            args.push("-NoIntellisense".into());
+        }
+        engine.ubt(&args, generate.then_some(self.llvm.root.as_path()))?;
         let ubt = start.elapsed();
         let publish = Instant::now();
-        let (files, headers, generated, units) =
-            commands::publish(&details, &self.dir, project.parent().unwrap(), engine)?;
-        println!(
-            "{files} source commands, {headers} headers, {generated} generated files, {units} background translation units. UBT {:.2}s, database {:.2}s.",
-            ubt.as_secs_f64(),
-            publish.elapsed().as_secs_f64()
-        );
-        Ok(())
+        let data = fs::read(details)?;
+        let model: model::TargetDetails<'_> = serde_json::from_slice(&data)?;
+        if generate {
+            let (files, headers, generated, units) =
+                commands::publish(&model, output, project.parent().unwrap(), engine)?;
+            println!(
+                "{files} source commands, {headers} headers, {generated} generated files, {units} background translation units. UBT {:.2}s, database {:.2}s.",
+                ubt.as_secs_f64(),
+                publish.elapsed().as_secs_f64()
+            );
+        }
+        Ok(model.launch_settings)
     }
 }
 

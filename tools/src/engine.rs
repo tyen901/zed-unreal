@@ -186,10 +186,6 @@ impl Engine {
         ensure!(exit.success(), "UnrealBuildTool exited {exit}");
         Ok(())
     }
-
-    pub fn editor(&self) -> PathBuf {
-        self.root.join("Engine/Binaries/Win64/UnrealEditor.exe")
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,20 +244,19 @@ pub fn query(engine: &Engine, project: &Path) -> Result<Vec<Target>> {
     Ok(targets)
 }
 
-pub fn pick<'a>(targets: &'a [Target], requested: Option<&str>) -> Result<&'a str> {
+pub fn pick<'a>(targets: &'a [Target], requested: Option<&str>) -> Result<&'a Target> {
     if let Some(name) = requested {
         return targets
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(name))
-            .map(|t| t.name.as_str())
             .with_context(|| format!("UBT did not report target {name}"));
     }
     let editors: Vec<_> = targets.iter().filter(|t| t.kind == "Editor").collect();
     if let Some(t) = editors.iter().find(|t| t.is_default == Some(true)) {
-        return Ok(&t.name);
+        return Ok(t);
     }
     match editors.as_slice() {
-        [t] => Ok(&t.name),
+        [t] => Ok(t),
         [] => bail!("No editor target; choose an actual project target with --target"),
         _ => bail!(
             "Multiple editor targets: {}. Set --target to the one to index.",
@@ -292,8 +287,11 @@ mod tests {
             editor("ToolsEditor", Some(false)),
             editor("GameEditor", Some(true)),
         ];
-        assert_eq!(pick(&targets, None).unwrap(), "GameEditor");
-        assert_eq!(pick(&targets, Some("toolseditor")).unwrap(), "ToolsEditor");
+        assert_eq!(pick(&targets, None).unwrap().name, "GameEditor");
+        assert_eq!(
+            pick(&targets, Some("toolseditor")).unwrap().name,
+            "ToolsEditor"
+        );
         assert!(pick(&[editor("One", None), editor("Two", None)], None).is_err());
     }
 }

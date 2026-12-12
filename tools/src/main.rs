@@ -26,16 +26,16 @@ enum Action {
 struct Args {
     #[arg(value_enum)]
     action: Action,
-    /// Descriptor, or a directory containing exactly one .uproject.
+    /// A .uproject or its directory.
     #[arg(long, env = "ZED_UNREAL_PROJECT", default_value = ".")]
     project: PathBuf,
-    /// Zed worktree root; defaults to the directory containing the descriptor.
+    /// Zed worktree root (defaults to the project directory).
     #[arg(long, env = "ZED_UNREAL_WORKSPACE")]
     workspace: Option<PathBuf>,
     /// Explicit engine root for an unregistered source build.
     #[arg(long, env = "UE_ENGINE_ROOT")]
     engine: Option<PathBuf>,
-    /// A real UBT target (default: the project's default Editor target).
+    /// UBT target (defaults to the editor target).
     #[arg(long, env = "ZED_UNREAL_TARGET")]
     target: Option<String>,
     #[arg(
@@ -101,7 +101,7 @@ fn main() -> Result<()> {
     if matches!(args.action, Action::Build) {
         return engine.ubt(
             &[
-                target.into(),
+                target.name.clone(),
                 "Win64".into(),
                 config.into(),
                 format!("-Project={}", project.display()),
@@ -112,8 +112,8 @@ fn main() -> Result<()> {
     }
 
     let root = workspace_root(args.workspace.as_deref(), &project)?;
-    let db = index::Database::prepare(&engine, &project, target, config, refresh)?;
-    workspace::configure(&root, &project, &engine, &targets, target, config, &db)?;
-    println!("{target} ({config}), {}", db.dir.display());
+    let (db, launch) = index::Database::prepare(&engine, &project, &target.name, config, refresh)?;
+    workspace::configure(&root, &project, launch, &targets, target, config, &db)?;
+    println!("{} ({config}), {}", target.name, db.dir.display());
     Ok(())
 }

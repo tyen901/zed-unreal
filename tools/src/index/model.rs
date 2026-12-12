@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -8,12 +8,20 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchSettings {
+    pub binary_path: String,
+    pub arguments: Vec<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TargetDetails<'a> {
-    dir_to_module: BTreeMap<PathBuf, String>,
+    pub launch_settings: LaunchSettings,
+    dir_to_module: Option<BTreeMap<PathBuf, String>>,
     #[serde(borrow)]
-    module_to_compile_settings: HashMap<String, &'a RawValue>,
+    module_to_compile_settings: Option<HashMap<String, &'a RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -32,25 +40,36 @@ pub(super) struct Module {
 }
 
 impl TargetDetails<'_> {
-    pub fn modules(self, root: &Path) -> Result<BTreeMap<String, Module>> {
+    pub fn modules(&self, root: &Path) -> Result<BTreeMap<String, Module>> {
+        let dirs = self
+            .dir_to_module
+            .as_ref()
+            .context("Missing UBT module paths")?;
+        let settings = self
+            .module_to_compile_settings
+            .as_ref()
+            .context("Missing UBT compile settings")?;
         let mut modules = BTreeMap::<String, Module>::new();
-        for (dir, name) in self.dir_to_module {
+        for (dir, name) in dirs {
             let Ok(relative) = dir.strip_prefix(root) else {
                 continue;
             };
             let generated = relative
                 .iter()
                 .any(|part| part.eq_ignore_ascii_case("Intermediate"));
-            let directory = if generated { dir.join("UHT") } else { dir };
+            let directory = if generated {
+                dir.join("UHT")
+            } else {
+                dir.clone()
+            };
             if !directory.is_dir() {
                 continue;
             }
-            let module = match modules.entry(name) {
+            let module = match modules.entry(name.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let name = entry.key();
-                    let raw = self
-                        .module_to_compile_settings
+                    let raw = settings
                         .get(name)
                         .with_context(|| format!("Missing UBT compile settings for {name}"))?;
                     let settings = serde_json::from_str(raw.get())
