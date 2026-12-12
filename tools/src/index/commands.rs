@@ -1,5 +1,6 @@
 use super::{
     CDB, PROJECT_SOURCES,
+    inputs::Inputs,
     model::{Module, TargetDetails},
 };
 use crate::engine::Engine;
@@ -7,14 +8,13 @@ use anyhow::{Result, ensure};
 use regex_lite::Regex;
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fmt::Write as _,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io::Write,
     path::{Path, PathBuf},
 };
-use walkdir::WalkDir;
 
 // TargetRules.NumIncludedBytesPerUnityCPP in UE 5.8.
 const UNITY_BYTES: u64 = 384 * 1024;
@@ -33,8 +33,31 @@ struct Publisher<'a> {
     sources: Regex,
     entries: Vec<Entry>,
     authored: usize,
+    headers: usize,
     generated: usize,
     units: usize,
+}
+
+fn add_headers(groups: &mut [Vec<PathBuf>], headers: BTreeSet<PathBuf>) {
+    // Include a header after its implementation so normal include guards
+    // can skip it. Unreferenced headers share the first job in their module.
+    let mut owners = HashMap::new();
+    for (index, files) in groups.iter().enumerate() {
+        for file in files {
+            if let Some(stem) = file.file_stem().and_then(|name| name.to_str()) {
+                owners.insert(stem.strip_suffix(".gen").unwrap_or(stem).to_owned(), index);
+            }
+        }
+    }
+    for file in headers {
+        let owner = file
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|stem| owners.get(stem))
+            .copied()
+            .unwrap_or_default();
+        groups[owner].push(file);
+    }
 }
 
 pub(super) fn publish(
@@ -42,7 +65,7 @@ pub(super) fn publish(
     dir: &Path,
     root: &Path,
     engine: &Engine,
-) -> Result<(usize, usize, usize)> {
+) -> Result<(usize, usize, usize, usize)> {
     let data = fs::read(details)?;
     let target: TargetDetails<'_> = serde_json::from_slice(&data)?;
     let mut db = Publisher {
@@ -52,6 +75,7 @@ pub(super) fn publish(
         sources: Regex::new(&format!("(?i)^{PROJECT_SOURCES}$"))?,
         entries: Vec::new(),
         authored: 0,
+        headers: 0,
         generated: 0,
         units: 0,
     };
@@ -69,7 +93,7 @@ pub(super) fn publish(
         stage.write_all(&data)?;
         stage.persist(path)?;
     }
-    Ok((db.authored, db.generated, db.units))
+    Ok((db.authored, db.headers, db.generated, db.units))
 }
 
 impl Publisher<'_> {
@@ -86,26 +110,15 @@ impl Publisher<'_> {
     }
 
     fn module(&mut self, module: &Module) -> Result<()> {
-        let mut sources = BTreeSet::new();
-        for dir in &module.sources {
-            for item in WalkDir::new(dir) {
-                let item = item?;
-                if item.file_type().is_file()
-                    && item.path().extension().is_some_and(|ext| {
-                        ["cpp", "cc", "cxx", "c"]
-                            .iter()
-                            .any(|kind| ext.eq_ignore_ascii_case(kind))
-                    })
-                {
-                    sources.insert(item.into_path());
-                }
-            }
-        }
-        if sources.is_empty() {
+        let Inputs {
+            sources,
+            headers,
+            generated,
+        } = Inputs::collect(module)?;
+        if sources.is_empty() && headers.is_empty() {
             return Ok(());
         }
 
-        let mut generated = module.reflection(&sources)?;
         let flags = |language| {
             let args = module.settings.response(language)?;
             write_content(self.output, "rsp", &args)
@@ -115,6 +128,7 @@ impl Publisher<'_> {
         let mut groups = Vec::<Vec<PathBuf>>::new();
         let mut bytes = 0;
         self.authored += sources.len();
+        self.headers += headers.len();
         for file in sources {
             let relative = file
                 .strip_prefix(self.project)?
@@ -141,21 +155,15 @@ impl Publisher<'_> {
 
         // Use the same module flags for UHT output. Spread generated code
         // across the existing jobs so it does not need a second header parse.
-        let inline = module
-            .settings
-            .intermediate()?
-            .join("PerModuleInline.gen.cpp");
-        if inline.is_file() {
-            generated.insert(inline);
-        }
         self.generated += generated.len();
-        if groups.is_empty() && !generated.is_empty() {
+        if groups.is_empty() && (!generated.is_empty() || !headers.is_empty()) {
             groups.push(Vec::new());
         }
         let count = groups.len();
         for (i, file) in generated.into_iter().enumerate() {
             groups[i % count].push(file);
         }
+        add_headers(&mut groups, headers);
         for files in groups {
             let mut text = format!("// {}\n", cpp.display());
             for file in files {
@@ -221,6 +229,12 @@ mod tests {
                 expected.insert(file);
             }
             fs::write(inc.join("UHT/Inline.gen.cpp"), "")?;
+            let standalone = source.join("Unpaired.h");
+            fs::write(&standalone, "#pragma once")?;
+            expected.insert(standalone);
+            fs::write(source.join("Excluded.h"), "")?;
+            fs::create_dir_all(build.join("H/0"))?;
+            fs::write(build.join("H/0/Unpaired.h.cpp"), "")?;
             if name == "Game" {
                 // The IDE target has a native unity map.
                 fs::write(
@@ -249,7 +263,7 @@ mod tests {
         }
         fs::write(root.join("Source/Game/Native.c"), "")?;
         fs::write(&details, data.to_string())?;
-        assert_eq!(publish(&details, &output, &root, &engine)?, (3, 4, 3));
+        assert_eq!(publish(&details, &output, &root, &engine)?, (3, 2, 4, 3));
         let database = fs::read(output.join(CDB))?;
         let entries: Vec<Value> = serde_json::from_slice(&database)?;
         assert_eq!(entries.len(), 5);

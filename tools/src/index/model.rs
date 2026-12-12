@@ -1,10 +1,8 @@
-use crate::engine::read_json;
 use anyhow::{Context, Result};
-use regex_lite::Regex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -33,72 +31,6 @@ pub(super) struct Module {
     pub settings: CompileSettings,
     pub sources: Vec<PathBuf>,
     pub generated: Vec<PathBuf>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct LiveCodingInfo {
-    remap_unity_files: HashMap<String, Vec<String>>,
-}
-
-impl Module {
-    pub fn reflection(&self, sources: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
-        let mut generated = BTreeSet::new();
-        for dir in &self.generated {
-            for item in fs::read_dir(dir)? {
-                let item = item?;
-                if item.file_name().to_string_lossy().ends_with(".gen.cpp") {
-                    generated.insert(item.path());
-                }
-            }
-        }
-        if generated.is_empty() {
-            return Ok(generated);
-        }
-
-        // UEBuildModuleCPP removes inlined reflection code before writing
-        // the unity map. The module initializer identifies a UHT unity group.
-        let map = self.settings.intermediate()?.join("LiveCodingInfo.json");
-        if map.is_file() {
-            let info: LiveCodingInfo = read_json(&map)?;
-            let members = info
-                .remap_unity_files
-                .values()
-                .flatten()
-                .filter_map(|file| file.strip_suffix(".obj"))
-                .collect::<HashSet<_>>();
-            if members.iter().any(|name| name.ends_with(".init.gen.cpp")) {
-                generated.retain(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| members.contains(name))
-                });
-                return Ok(generated);
-            }
-        }
-
-        // Shipping and Test omit the map. Match the include directive used
-        // by SourceFileMetadataCache without doing another directory walk.
-        let inline =
-            Regex::new(r"(?m)^\s*#\s*include\s*UE_INLINE_GENERATED_CPP_BY_NAME\(([^)\r\n]+)\)")?;
-        for file in sources {
-            if !file
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("cpp"))
-            {
-                continue;
-            }
-            let bytes = fs::read(file)?;
-            let text = String::from_utf8_lossy(&bytes);
-            for capture in inline.captures_iter(text.trim_start_matches('\u{feff}')) {
-                let name = format!("{}.gen.cpp", capture[1].trim());
-                for dir in &self.generated {
-                    generated.remove(&dir.join(&name));
-                }
-            }
-        }
-        Ok(generated)
-    }
 }
 
 impl TargetDetails<'_> {

@@ -24,7 +24,9 @@ The extension reads `PreferredClangVersions` from the engine's `Engine/Config/Wi
 
 On generation or refresh, UnrealBuildTool's `-Mode=Query -Query=TargetDetails` supplies the active modules, language options and forced includes. The tool copies each module's native compiler flags from its `.Shared.rsp` file so clangd sees the same system include paths and shared Unreal headers. An existing project or `build/` compilation database takes precedence and stays untouched.
 
-Each authored source keeps its own command for editing and header lookup. For background indexing, clangd parses batches of project and plugin `.cpp` files together with their module's generated reflection code. Each batch shares the work of parsing Unreal headers. As with a unity build, file-local macros or duplicate names can affect the background index. The standalone command always applies to an open source file.
+Each authored source keeps its own command for editing and header lookup. For background indexing, clangd parses batches of project and plugin `.cpp` files together with their module's generated reflection code. The tool checks Unreal's unity map to avoid adding reflection files already included by a source file. Each batch shares the work of parsing Unreal headers. As with a unity build, file-local macros or duplicate names can affect the background index. The standalone command always applies to an open source file.
+
+UnrealBuildTool's `-IncludeHeaders` identifies headers that can compile independently, including those no source file includes. These go at the end of the matching batch so normal include guards can skip headers already loaded. They need no additional background jobs.
 
 Generated workspaces index standard headers as they are included. To request completions for unreferenced standard-library symbols in an empty file, set [`Index.StandardLibrary`](https://clangd.llvm.org/config#standardlibrary) to `true` in your own `.clangd` fragment. This enables an extra pass at language server startup.
 

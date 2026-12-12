@@ -1,5 +1,6 @@
 mod clangd;
 mod commands;
+mod inputs;
 mod model;
 
 use crate::{
@@ -39,6 +40,7 @@ pub fn generated_root(engine: &Engine, project: &Path) -> PathBuf {
         &engine.root,
         &engine.version,
         engine.changelist,
+        project,
         "TargetDetails",
         PROJECT_SOURCES,
     )
@@ -95,15 +97,16 @@ impl Database {
                 "-Compiler=Clang".into(),
                 format!("-CompilerVersion={}", llvm.version),
                 "-NoVFS".into(),
+                "-IncludeHeaders".into(),
             ],
             Some(&llvm.root),
         )?;
         let ubt = start.elapsed();
         let publish = Instant::now();
-        let (files, generated, units) =
+        let (files, headers, generated, units) =
             commands::publish(&details, &self.dir, project.parent().unwrap(), engine)?;
         println!(
-            "{files} source commands, {generated} generated files, {units} background translation units. UBT {:.2}s, database {:.2}s.",
+            "{files} source commands, {headers} headers, {generated} generated files, {units} background translation units. UBT {:.2}s, database {:.2}s.",
             ubt.as_secs_f64(),
             publish.elapsed().as_secs_f64()
         );
