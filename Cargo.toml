@@ -9,3 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 zed_extension_api = "0.7.0"
+
+[lints.clippy]
+all = "deny"
+pedantic = "deny"
