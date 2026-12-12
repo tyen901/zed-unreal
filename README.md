@@ -14,6 +14,8 @@ Install the engine's preferred Windows LLVM release. For UE 5.8, use [LLVM 20.1.
 
 Zed sends open tabs straight to [clangd's dynamic index](https://clangd.llvm.org/design/indexing). They can resolve symbols in the open files and their includes while the rest of the project indexes at lower priority. Use **editor: switch source header** to jump to a matching file immediately. Full workspace references become available as the background queue finishes.
 
+With [Zed's default Windows shortcuts](https://github.com/zed-industries/zed/blob/main/assets/keymaps/default-windows.json), press **Ctrl+Shift+O** for the current file's outline or **Ctrl+T** to search project symbols. On a prepared workspace, project symbol search can use the saved index while clangd is still parsing the open tabs.
+
 New setups keep the parsed includes for open files in memory and run clang-tidy on demand. Text completions are available while clangd prepares semantic results. To reduce RAM use, set `--pch-storage=disk` in `lsp.clangd.binary.arguments`. The existing choices for storage, linting, worker count and priority are preserved.
 
 clangd automatically sizes its worker pool for the host CPU. Adding `-j=4` to the same arguments limits parallel parsing on memory-constrained machines. It applies to both background indexing and interactive requests. Increasing the worker count also increases the number of Unreal headers clangd can parse simultaneously.
