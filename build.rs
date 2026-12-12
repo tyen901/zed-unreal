@@ -15,14 +15,7 @@ fn build_windows_companion() {
     }
     let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools");
     let status = Command::new(env::var_os("CARGO").expect("Cargo is compiling the extension"))
-        .args([
-            "build",
-            "--locked",
-            "--release",
-            "--jobs",
-            "2",
-            "--target-dir",
-        ])
+        .args(["build", "--locked", "--release", "--target-dir"])
         .arg(tools.join("target"))
         .current_dir(&tools)
         .env_remove("CARGO_BUILD_TARGET")
