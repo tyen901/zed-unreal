@@ -20,6 +20,8 @@ After editing the extension, run **zed: rebuild dev extension**. The build also 
 - Set a breakpoint in C++, press **F4** and select **Debug Editor**. [Zed](https://zed.dev/docs/debugger#build-tasks) runs the matching build task, then launches the project under CodeLLDB.
 - **Open Unreal Editor** launches without debugging.
 
+Generated launches disable LLDB's GDB JIT loader because its internal breakpoint can stall Unreal during NVIDIA shader compilation. Native C++ breakpoints and watchpoints still work. If you need JIT-generated symbols, change `settings set plugin.jit-loader.gdb.enable off` to `settings set plugin.jit-loader.gdb.enable on` in `.zed/debug.json`. Refresh preserves this choice.
+
 For unoptimized game code, set `ZED_UNREAL_CONFIG=DebugGame` before starting Zed and refresh from the `.uproject`.
 
 ## C++ index

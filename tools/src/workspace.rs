@@ -16,6 +16,7 @@ use std::{
 
 const PROJECT_COMMAND: &str = "& $env:ZED_UNREAL_TOOL $env:ZED_UNREAL_ACTION; exit $LASTEXITCODE";
 const DATABASE_ARG: &str = "--compile-commands-dir=";
+const DISABLE_JIT: &str = "settings set plugin.jit-loader.gdb.enable off";
 
 fn edit(path: &Path, default: &str, apply: impl FnOnce(&CstRootNode) -> Result<()>) -> Result<()> {
     let original = match fs::read_to_string(path) {
@@ -63,6 +64,19 @@ fn entries(path: &Path, project: &str, mut wanted: BTreeMap<String, Value>) -> R
             };
             if let Some(Value::Object(fields)) = wanted.remove(label) {
                 for (key, value) in fields {
+                    if key == "initCommands"
+                        && let Some(commands) = object.array_value(&key)
+                    {
+                        let configured = commands
+                            .elements()
+                            .into_iter()
+                            .filter_map(|node| node.as_string_lit()?.decoded_value().ok())
+                            .any(|cmd| cmd.contains("plugin.jit-loader.gdb.enable"));
+                        if !configured {
+                            commands.insert(0, DISABLE_JIT.into());
+                        }
+                        continue;
+                    }
                     set(&object, &key, value);
                 }
             } else if existing["command"] == PROJECT_COMMAND
@@ -255,6 +269,7 @@ pub fn configure(
     let debug = json!({
         "label": (label.as_str()),
         "adapter": "CodeLLDB",
+        "initCommands": [DISABLE_JIT],
         "request": "launch",
         "program": (launch.binary_path),
         "args": (launch.arguments),
