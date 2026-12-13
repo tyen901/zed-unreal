@@ -1,5 +1,6 @@
-use crate::{Args, engine, index, workspace, workspace_root};
+use crate::{Args, engine, index, job, llvm::Llvm, workspace, workspace_root};
 use anyhow::{Context, Result};
+use crossbeam_channel::{Sender, select};
 use lsp_server::{Connection, Message, Notification, ReqQueue};
 use lsp_types::{
     DidOpenTextDocumentParams, MessageActionItem, MessageType, ServerCapabilities,
@@ -11,54 +12,45 @@ use lsp_types::{
 use serde_json::to_value;
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
 const GENERATE: &str = "Generate";
+const RETRY: &str = "Retry";
 const DECLINE: &str = "Not now";
 
-fn ready(project: &Path, root: &Path, args: &Args) -> bool {
-    let Some(folder) = project.parent() else {
-        return false;
-    };
-    let Some(path) = workspace::configured_database(root) else {
-        return false;
-    };
-    if path == folder || path == folder.join("build") {
-        return index::database_available(&path);
-    }
-    let Ok(engine) = engine::read_json::<engine::Descriptor>(project)
-        .and_then(|descriptor| descriptor.engine(project, args.engine.as_deref()))
-    else {
-        return false;
-    };
-    let root = engine.cache_dir(project);
-    let Ok(variant) = path.strip_prefix(root) else {
-        return false;
-    };
-    let mut parts = variant.iter();
-    let (Some(target), Some(config), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    args.target
-        .as_deref()
-        .is_none_or(|t| target.eq_ignore_ascii_case(t))
-        && args
-            .config
-            .as_deref()
-            .is_none_or(|c| config.eq_ignore_ascii_case(c))
-        && index::database_available(&path)
+struct Setup {
+    project: PathBuf,
+    root: PathBuf,
 }
 
-fn configure(connection: &Connection, project: &Path, root: &Path, args: &Args) -> Result<()> {
+fn ready(project: &Path, root: &Path, args: &Args) -> Result<bool> {
+    let descriptor: engine::Descriptor = crate::files::read_json(project)?;
+    let engine = descriptor.engine(project, args.engine.as_deref())?;
+    let llvm = Llvm::preferred(&engine)?;
+    let clangd = llvm.bin("clangd.exe");
+    let Some(path) = workspace::configured_database(root, &clangd) else {
+        return Ok(false);
+    };
+    let Some(targets) = engine.cached_targets() else {
+        return Ok(false);
+    };
+    let target = engine::pick(&targets, args.target.as_deref())?;
+    let config = args.config.as_deref().unwrap_or("Development");
+    let output = engine.cache_dir.join(&target.name).join(config);
+    let db = index::Database::resolve(llvm, project, &output);
+    Ok(path == db.dir && clangd.is_file() && db.available())
+}
+
+fn configure(sender: Sender<(Setup, Result<bool>)>, setup: Setup, args: &Args) -> Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("configure")
         .arg("--project")
-        .arg(project)
+        .arg(&setup.project)
         .arg("--workspace")
-        .arg(root)
+        .arg(&setup.root)
         .stdin(Stdio::null());
     if let Some(engine) = &args.engine {
         command.arg("--engine").arg(engine);
@@ -70,50 +62,58 @@ fn configure(connection: &Connection, project: &Path, root: &Path, args: &Args) 
         command.arg("--config").arg(config);
     }
 
-    let sender = connection.sender.clone();
     std::thread::spawn(move || {
-        let notify = |typ, message| {
-            let _ = sender.send(
-                Notification::new(
-                    ShowMessage::METHOD.into(),
-                    ShowMessageParams { typ, message },
-                )
-                .into(),
-            );
+        let result = match command.output().context("Starting Unreal workspace setup") {
+            Ok(output) if output.status.code() == Some(job::CANCELLED) => Ok(false),
+            Ok(output) if output.status.success() => Ok(true),
+            Ok(output) => Err(anyhow::anyhow!(
+                "{} {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(error) => Err(error),
         };
-        notify(
-            MessageType::INFO,
-            "Preparing Unreal C++ compile commands...".into(),
-        );
-        match command.output().context("Starting Unreal workspace setup") {
-            Ok(output) if output.status.success() => notify(
-                MessageType::INFO,
-                "Compile commands ready. Open a C++ file to start clangd indexing.".into(),
-            ),
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let mut details = stdout
-                    .lines()
-                    .chain(stderr.lines())
-                    .rev()
-                    .filter(|line| !line.trim().is_empty())
-                    .take(5)
-                    .collect::<Vec<_>>();
-                details.reverse();
-                let details = details.join("\n");
-                notify(
-                    MessageType::ERROR,
-                    format!("Unreal setup failed. {details}"),
-                );
-            }
-            Err(error) => notify(
-                MessageType::ERROR,
-                format!("Unreal setup failed: {error:#}"),
-            ),
-        }
+        let _ = sender.send((setup, result));
     });
     Ok(())
+}
+
+fn prompt(message: String, typ: MessageType, action: &str) -> ShowMessageRequestParams {
+    ShowMessageRequestParams {
+        typ,
+        message,
+        actions: Some(
+            [action, DECLINE]
+                .into_iter()
+                .map(|title| MessageActionItem {
+                    title: title.into(),
+                    properties: HashMap::new(),
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn status(connection: &Connection, message: &str) -> Result<()> {
+    connection.sender.send(
+        Notification::new(
+            ShowMessage::METHOD.into(),
+            ShowMessageParams {
+                typ: MessageType::INFO,
+                message: message.into(),
+            },
+        )
+        .into(),
+    )?;
+    Ok(())
+}
+
+fn opened_project(params: serde_json::Value, args: &Args) -> Option<Setup> {
+    let opened: DidOpenTextDocumentParams = serde_json::from_value(params).ok()?;
+    let path = opened.text_document.uri.to_file_path().ok()?;
+    let project = engine::descriptor(&path).ok()?;
+    let root = workspace_root(args.workspace.as_deref(), &project).ok()?;
+    Some(Setup { project, root })
 }
 
 pub fn serve(args: &Args) -> Result<()> {
@@ -128,9 +128,36 @@ pub fn serve(args: &Args) -> Result<()> {
         ..Default::default()
     })?)?;
 
-    let mut seen = HashSet::new();
+    let mut pending = HashSet::new();
     let mut requests = ReqQueue::<(), _>::default();
-    for event in &connection.receiver {
+    let (results, finished) = crossbeam_channel::unbounded::<(Setup, Result<bool>)>();
+    loop {
+        let event = select! {
+            recv(connection.receiver) -> message => match message {
+                Ok(message) => message,
+                Err(_) => break,
+            },
+            recv(finished) -> result => {
+                let (setup, result) = result?;
+                match result {
+                    Ok(completed) => {
+                        pending.remove(&setup.project);
+                        if completed {
+                            status(&connection, "Compile commands ready. Open a C++ file to start clangd indexing.")?;
+                        }
+                    }
+                    Err(error) => {
+                        let request = requests.outgoing.register(
+                            ShowMessageRequest::METHOD.into(),
+                            prompt(format!("Unreal setup failed. {error:#}"), MessageType::ERROR, RETRY),
+                            (setup, RETRY),
+                        );
+                        connection.sender.send(request.into())?;
+                    }
+                }
+                continue;
+            }
+        };
         match event {
             Message::Request(request) => {
                 if connection.handle_shutdown(&request)? {
@@ -146,49 +173,41 @@ pub fn serve(args: &Args) -> Result<()> {
                 )?;
             }
             Message::Notification(event) if event.method == DidOpenTextDocument::METHOD => {
-                let Ok(opened) = serde_json::from_value::<DidOpenTextDocumentParams>(event.params)
-                else {
+                let Some(setup) = opened_project(event.params, args) else {
                     continue;
                 };
-                let Ok(path) = opened.text_document.uri.to_file_path() else {
-                    continue;
-                };
-                let Ok(project) = engine::descriptor(&path) else {
-                    continue;
-                };
-                let Ok(root) = workspace_root(args.workspace.as_deref(), &project) else {
-                    continue;
-                };
-                if !seen.insert(project.clone()) || ready(&project, &root, args) {
+                if pending.contains(&setup.project)
+                    || ready(&setup.project, &setup.root, args).unwrap_or(false)
+                {
                     continue;
                 }
+                pending.insert(setup.project.clone());
                 let request = requests.outgoing.register(
                     ShowMessageRequest::METHOD.into(),
-                    ShowMessageRequestParams {
-                        typ: MessageType::INFO,
-                        message: "Generate the Unreal C++ index?".into(),
-                        actions: Some(
-                            [GENERATE, DECLINE]
-                                .into_iter()
-                                .map(|title| MessageActionItem {
-                                    title: title.into(),
-                                    properties: HashMap::new(),
-                                })
-                                .collect(),
-                        ),
-                    },
-                    (project, root),
+                    prompt(
+                        "Generate the Unreal C++ index? This downloads the engine's preferred LLVM if needed.".into(),
+                        MessageType::INFO,
+                        GENERATE,
+                    ),
+                    (setup, GENERATE),
                 );
                 connection.sender.send(request.into())?;
             }
             Message::Response(response) => {
-                if let Some((project, root)) = requests.outgoing.complete(response.id)
-                    && response
+                if let Some((setup, action)) = requests.outgoing.complete(response.id) {
+                    let accepted = response
                         .result
                         .and_then(|value| serde_json::from_value::<MessageActionItem>(value).ok())
-                        .is_some_and(|choice| choice.title == GENERATE)
-                {
-                    configure(&connection, &project, &root, args)?;
+                        .is_some_and(|choice| choice.title == action);
+                    if accepted {
+                        status(
+                            &connection,
+                            "Preparing Unreal C++ compile commands and installing LLVM if needed...",
+                        )?;
+                        configure(results.clone(), setup, args)?;
+                    } else {
+                        pending.remove(&setup.project);
+                    }
                 }
             }
             Message::Notification(_) => {}

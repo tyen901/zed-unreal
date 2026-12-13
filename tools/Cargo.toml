@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 semver = "1"
@@ -14,10 +15,14 @@ jsonc-parser = { version = "0.32", features = ["cst", "serde_json"] }
 regex-lite = "0.1"
 walkdir = "2.5"
 winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 dunce = "1"
 tempfile = "3"
 lsp-server = "0.7.9"
 lsp-types = "0.95.1"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
 
 [lints.clippy]
 all = "deny"

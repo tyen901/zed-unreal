@@ -1,5 +1,5 @@
 use super::{
-    CDB, PROJECT_SOURCES,
+    CDB, CompileCommand, PROJECT_SOURCES,
     inputs::Inputs,
     model::{CompileSettings, Module, TargetDetails},
     preamble,
@@ -7,32 +7,23 @@ use super::{
 use crate::engine::Engine;
 use anyhow::{Result, ensure};
 use regex_lite::Regex;
-use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
     fmt::Write as _,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io::Write,
     path::{Path, PathBuf},
 };
 
 // UE 5.8 TargetRules.NumIncludedBytesPerUnityCPP.
 const UNITY_BYTES: u64 = 384 * 1024;
 
-#[derive(Serialize)]
-struct Entry {
-    file: PathBuf,
-    directory: PathBuf,
-    arguments: Vec<String>,
-}
-
 struct Publisher<'a> {
     output: &'a Path,
     project: &'a Path,
     engine: &'a Path,
     sources: Regex,
-    entries: Vec<Entry>,
+    entries: Vec<CompileCommand>,
     preambles: HashMap<PathBuf, preamble::Prefix>,
     authored: usize,
     headers: usize,
@@ -65,6 +56,7 @@ pub(super) fn publish(
     dir: &Path,
     root: &Path,
     engine: &Engine,
+    compiler: &Path,
 ) -> Result<(usize, usize, usize, usize)> {
     let mut db = Publisher {
         output: dir,
@@ -79,6 +71,12 @@ pub(super) fn publish(
         units: 0,
     };
     for module in target.modules(root)?.into_values() {
+        ensure!(
+            module.settings.compiler_path == compiler,
+            "UBT selected {}. Expected the extension's preferred compiler at {}.",
+            module.settings.compiler_path.display(),
+            compiler.display()
+        );
         db.module(&module)?;
     }
     ensure!(db.authored > 0, "UBT reported no project C++ sources");
@@ -87,9 +85,7 @@ pub(super) fn publish(
     let path = dir.join(CDB);
     let data = serde_json::to_vec(&db.entries)?;
     if fs::read(&path).ok().as_deref() != Some(data.as_slice()) {
-        let mut stage = tempfile::NamedTempFile::new_in(dir)?;
-        stage.write_all(&data)?;
-        stage.persist(path)?;
+        crate::files::publish(&path, &data)?;
     }
     Ok((db.authored, db.headers, db.generated, db.units))
 }
@@ -102,7 +98,8 @@ impl Publisher<'_> {
         }
         arguments.push(format!("@{}", response.display()));
         arguments.push(file.display().to_string());
-        self.entries.push(Entry {
+        self.entries.push(CompileCommand {
+            command: None,
             arguments,
             directory: self.engine.join("Source"),
             file,
@@ -158,10 +155,17 @@ impl Publisher<'_> {
                 .strip_prefix(self.project)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let is_c = file.extension().is_some_and(|ext| ext == "c");
-            if is_c && c.is_none() {
-                c = Some(write_content(self.output, "rsp", &settings.response("c")?)?);
-            }
+            let is_c = file
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("c"));
+            let response = if is_c {
+                match &c {
+                    Some(path) => path,
+                    None => c.insert(write_content(self.output, "rsp", &settings.response("c")?)?),
+                }
+            } else {
+                &cpp
+            };
             let prefix = if self.sources.is_match(&relative) {
                 if groups.is_empty() || bytes >= UNITY_BYTES {
                     groups.push(Vec::new());
@@ -174,7 +178,6 @@ impl Publisher<'_> {
                 self.units += 1;
                 if is_c { None } else { include }
             };
-            let response = if is_c { c.as_ref().unwrap() } else { &cpp };
             self.entry(module, response, prefix, file);
         }
 
@@ -209,9 +212,7 @@ pub(super) fn write_content(dir: &Path, extension: &str, text: &str) -> Result<P
     text.hash(&mut hash);
     let path = dir.join(format!("{:016x}.{extension}", hash.finish()));
     if !path.is_file() {
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(text.as_bytes())?;
-        tmp.persist(&path)?;
+        crate::files::publish(&path, text.as_bytes())?;
     }
     Ok(path)
 }
@@ -228,9 +229,9 @@ mod tests {
         let engine = Engine {
             root: temp.path().join("UE"),
             version: "5.8.4".into(),
-            changelist: 1,
+            cache_dir: temp.path().join("Index"),
         };
-        let output = root.join("Intermediate/Zed");
+        let output = engine.cache_dir.join("GameEditor/Development");
         let mut data = json!({
             "dirToModule": {}, "moduleToCompileSettings": {},
             "launchSettings": {"binaryPath": "UnrealEditor.exe", "arguments": ["Game.uproject"]}
@@ -288,7 +289,11 @@ mod tests {
         fs::write(root.join("Source/Game/Native.c"), "")?;
         let json = data.to_string();
         let details = serde_json::from_str(&json)?;
-        assert_eq!(publish(&details, &output, &root, &engine)?, (3, 2, 4, 3));
+        let compiler = Path::new("clang-cl.exe");
+        assert_eq!(
+            publish(&details, &output, &root, &engine, compiler)?,
+            (3, 2, 4, 3)
+        );
         let database = fs::read(output.join(CDB))?;
         let entries: Vec<Value> = serde_json::from_slice(&database)?;
         assert_eq!(entries.len(), 5);
@@ -316,7 +321,7 @@ mod tests {
             }
         }
         assert!(expected.is_empty());
-        publish(&details, &output, &root, &engine)?;
+        publish(&details, &output, &root, &engine, compiler)?;
         assert_eq!(database, fs::read(output.join(CDB))?);
         Ok(())
     }

@@ -1,12 +1,12 @@
 use super::model::Module;
-use crate::engine::read_json;
+use crate::files::read_json;
 use anyhow::Result;
 use regex_lite::Regex;
 use serde::Deserialize;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
 
@@ -58,7 +58,7 @@ impl Inputs {
         files
             .headers
             .retain(|file| file.file_name().is_some_and(|name| eligible.contains(name)));
-        files.generated = module.reflection(&files.sources)?;
+        files.generated = module.reflection(&files.sources, intermediate)?;
         let inline = intermediate.join("PerModuleInline.gen.cpp");
         if inline.is_file() {
             files.generated.insert(inline);
@@ -74,7 +74,11 @@ struct LiveCodingInfo {
 }
 
 impl Module {
-    fn reflection(&self, sources: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
+    fn reflection(
+        &self,
+        sources: &BTreeSet<PathBuf>,
+        intermediate: &Path,
+    ) -> Result<BTreeSet<PathBuf>> {
         let mut generated = BTreeSet::new();
         for dir in &self.generated {
             for item in fs::read_dir(dir)? {
@@ -89,7 +93,7 @@ impl Module {
         }
 
         // UBT excludes inline reflection code from the unity map.
-        let map = self.settings.intermediate()?.join("LiveCodingInfo.json");
+        let map = intermediate.join("LiveCodingInfo.json");
         if map.is_file() {
             let info: LiveCodingInfo = read_json(&map)?;
             let members = info

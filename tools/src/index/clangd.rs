@@ -4,6 +4,7 @@ use std::{fs, path::Path};
 
 const MARKER: &str = "# Zed Unreal";
 const PROJECT_FLAGS: &str = "CompileFlags:\n  Add: [-DZED_UNREAL_PCH]\n";
+const SKIP_STL: &str = "Index:\n  StandardLibrary: false\n";
 
 fn user_config(text: &str) -> String {
     let mut user = String::new();
@@ -31,11 +32,18 @@ impl Database {
         };
         let mut config = user_config(&original);
         if self.generated {
+            // Background units live outside the project. Keep the shared-header
+            // flag scoped to those files so engine headers never import themselves.
+            let cached = self.dir.join(".clangd");
+            let flags = format!("{MARKER}\n{PROJECT_FLAGS}{SKIP_STL}");
+            if fs::read_to_string(&cached).as_deref().ok() != Some(flags.as_str()) {
+                crate::files::publish(&cached, flags.as_bytes())?;
+            }
             // The standalone STL pass would reparse Unreal's forced headers on startup.
             let standard_library = if config.contains("StandardLibrary:") {
                 ""
             } else {
-                "Index:\n  StandardLibrary: false\n"
+                SKIP_STL
             };
             if !config.is_empty() {
                 if !config.ends_with('\n') {
@@ -51,7 +59,7 @@ impl Database {
             );
         }
         if config != original {
-            fs::write(path, config)?;
+            crate::files::publish(&path, config.as_bytes())?;
         }
         Ok(())
     }
@@ -65,16 +73,19 @@ mod tests {
     #[test]
     fn generated_settings_are_idempotent_and_leave_user_fragments_alone() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let folder = temp.path();
+        let project = temp.path().join("Project");
+        let folder = project.as_path();
+        fs::create_dir(folder)?;
         let file = folder.join(".clangd");
         let mut db = Database {
-            dir: folder.join("Intermediate/Zed"),
+            dir: temp.path().join("Index"),
             generated: true,
             llvm: Llvm {
                 root: folder.into(),
                 version: semver::Version::new(20, 1, 8),
             },
         };
+        fs::create_dir(&db.dir)?;
         db.configure(folder)?;
         let original = fs::read_to_string(&file)?;
         assert!(original.contains("StandardLibrary: false"));

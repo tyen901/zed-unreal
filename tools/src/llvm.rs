@@ -1,9 +1,10 @@
-use crate::engine::{Engine, read_json};
-use anyhow::{Context, Result, bail};
+mod install;
+
+use crate::{engine::Engine, files::read_json};
+use anyhow::{Context, Result};
 use semver::Version;
 use serde::Deserialize;
 use std::{
-    env,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -16,16 +17,12 @@ struct WindowsSdk {
 
 // Match MicrosoftPlatformSDK.GetLatestPreferredVersion.
 fn preferred_version(sdk: &WindowsSdk) -> Result<Version> {
-    sdk.preferred
-        .iter()
-        .map(|range| {
-            let minimum = range.split_once('-').map_or(range.as_str(), |(min, _)| min);
-            Version::parse(minimum)
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .max()
-        .context("No preferred Clang version in Windows_SDK.json")
+    let mut preferred = None;
+    for range in &sdk.preferred {
+        let minimum = range.split_once('-').map_or(range.as_str(), |(min, _)| min);
+        preferred = preferred.max(Some(Version::parse(minimum)?));
+    }
+    preferred.context("No preferred Clang version in Windows_SDK.json")
 }
 
 pub struct Llvm {
@@ -34,36 +31,35 @@ pub struct Llvm {
 }
 
 impl Llvm {
-    pub fn resolve(engine: &Engine) -> Result<Self> {
+    pub fn preferred(engine: &Engine) -> Result<Self> {
         let sdk = engine.root.join("Engine/Config/Windows/Windows_SDK.json");
         let version = preferred_version(&read_json(&sdk)?)?;
-        let candidates = [
-            env::var_os("LLVM_PATH").map(PathBuf::from),
-            env::var_os("LOCALAPPDATA")
-                .map(|dir| PathBuf::from(dir).join(format!("ZedUnreal/LLVM-{version}"))),
-            env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("LLVM")),
-        ];
-        for root in candidates.into_iter().flatten() {
-            let bin = root.join("bin");
-            if ["clang-cl.exe", "clangd.exe", "clang-tidy.exe"]
-                .iter()
-                .all(|tool| matches_version(&bin.join(tool), &version))
-            {
-                return Ok(Self {
-                    root: dunce::canonicalize(root)?,
-                    version,
-                });
-            }
-        }
-        bail!(
-            "UE {} prefers LLVM {version}. Install the Windows x64 LLVM {version} tools and set LLVM_PATH to their root.",
-            engine.version
-        )
+        let root = crate::files::data_dir()?.join(format!("LLVM-{version}"));
+        Ok(Self { root, version })
+    }
+
+    pub fn ensure(engine: &Engine) -> Result<Self> {
+        let llvm = Self::preferred(engine)?;
+        install::install(&llvm.root, &llvm.version).with_context(|| {
+            format!(
+                "UE {} requires LLVM {} in {}",
+                engine.version,
+                llvm.version,
+                llvm.root.display()
+            )
+        })?;
+        Ok(llvm)
     }
 
     pub fn bin(&self, tool: &str) -> PathBuf {
         self.root.join("bin").join(tool)
     }
+}
+
+fn has_tools(root: &Path, version: &Version) -> bool {
+    ["clang-cl.exe", "clangd.exe", "clang-tidy.exe"]
+        .iter()
+        .all(|tool| matches_version(&root.join("bin").join(tool), version))
 }
 
 fn matches_version(path: &Path, version: &Version) -> bool {

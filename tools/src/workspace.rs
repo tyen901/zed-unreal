@@ -29,7 +29,7 @@ fn edit(path: &Path, default: &str, apply: impl FnOnce(&CstRootNode) -> Result<(
     apply(&doc)?;
     let updated = doc.to_string();
     if updated != original {
-        fs::write(path, updated).with_context(|| format!("Writing {}", path.display()))?;
+        crate::files::publish(path, updated.as_bytes())?;
     }
     Ok(())
 }
@@ -79,16 +79,32 @@ fn entries(path: &Path, project: &str, mut wanted: BTreeMap<String, Value>) -> R
     })
 }
 
-pub fn configured_database(root: &Path) -> Option<PathBuf> {
+pub fn configured_database(root: &Path, clangd: &Path) -> Option<PathBuf> {
     let text = fs::read_to_string(root.join(".zed/settings.json")).ok()?;
     let settings = CstRootNode::parse(&text, &ParseOptions::default())
         .ok()?
         .to_serde_value()?;
-    let args = settings["lsp"]["clangd"]["binary"]["arguments"].as_array()?;
+    let binary = &settings["lsp"]["clangd"]["binary"];
+    if Path::new(binary["path"].as_str()?) != clangd {
+        return None;
+    }
+    let args = binary["arguments"].as_array()?;
     args.iter().find_map(|arg| {
         let path = arg.as_str()?.strip_prefix(DATABASE_ARG)?;
         Some(root.join(path))
     })
+}
+
+fn option_name(arg: &str) -> &str {
+    let flag = arg.trim_start_matches('-');
+    // LLVM accepts -j4, -j=4 and -j 4.
+    if flag
+        .strip_prefix('j')
+        .is_some_and(|n| n.parse::<u32>().is_ok())
+    {
+        return "j";
+    }
+    flag.split_once('=').map_or(flag, |(name, _)| name)
 }
 
 fn settings(path: &Path, clangd: &Path, db: &Path) -> Result<()> {
@@ -120,7 +136,7 @@ fn settings(path: &Path, clangd: &Path, db: &Path) -> Result<()> {
         // Engine headers sit outside the project .clangd search path.
         let database = format!("{DATABASE_ARG}{}", db.display());
         let mut installed = false;
-        let mut configured = Vec::new();
+        let mut defaults = vec!["--pch-storage=memory", "--clang-tidy=false", "-j=4"];
         let mut skip_value = false;
         for arg in args.elements() {
             let Some(lit) = arg.as_string_lit() else {
@@ -129,9 +145,7 @@ fn settings(path: &Path, clangd: &Path, db: &Path) -> Result<()> {
             let value = lit.decoded_value()?;
             if std::mem::take(&mut skip_value) && !value.starts_with('-') {
                 lit.remove();
-            } else if value.trim_start_matches('-').split('=').next()
-                == Some("compile-commands-dir")
-            {
+            } else if option_name(&value) == "compile-commands-dir" {
                 skip_value = !value.contains('=');
                 if installed {
                     lit.remove();
@@ -140,19 +154,14 @@ fn settings(path: &Path, clangd: &Path, db: &Path) -> Result<()> {
                 }
                 installed = true;
             } else {
-                configured.push(value);
+                defaults.retain(|arg| option_name(arg) != option_name(&value));
             }
         }
         if !installed {
             args.append(database.into());
         }
-        for (option, value) in [("pch-storage", "memory"), ("clang-tidy", "false")] {
-            if !configured
-                .iter()
-                .any(|arg| arg.trim_start_matches('-').split('=').next() == Some(option))
-            {
-                args.append(format!("--{option}={value}").into());
-            }
+        for default in defaults {
+            args.append(default.into());
         }
         Ok(())
     })
@@ -176,32 +185,30 @@ pub fn configure(
     let directory = root.join(".zed");
     fs::create_dir_all(&directory)?;
     let mut tasks = BTreeMap::new();
-    let mut task = |title: &str, command: &str, env: Value| {
+    let mut task = |title: &str, command: &str, env: Value, replace: bool| {
         let label = format!("{prefix} {title}");
-        tasks.insert(
-            label.clone(),
-            json!({
-                "label": label,
-                "command": command,
-                "cwd": "$ZED_WORKTREE_ROOT",
-                "env": env,
-                "shell": {"program": "powershell.exe"},
-                "save": "all",
-                "reveal": "always",
-                "show_command": false
-            }),
-        );
+        let mut definition = json!({
+            "label": (label.as_str()),
+            "command": command,
+            "cwd": "$ZED_WORKTREE_ROOT",
+            "env": env,
+            "shell": {"program": "powershell.exe"},
+            "save": "all",
+            "reveal": "always",
+            "show_command": false
+        });
+        if replace && let Value::Object(fields) = &mut definition {
+            fields.push(("allow_concurrent_runs".into(), true.into()));
+        }
+        tasks.insert(label, definition);
     };
 
     let tool = std::env::current_exe()?;
-    let tool = tool.to_string_lossy();
-    let tool: &str = tool.as_ref();
-    let relative_project = relative.as_str();
     let companion = |action: &str, target: &str| {
         json!({
-            "ZED_UNREAL_TOOL": tool,
+            "ZED_UNREAL_TOOL": (tool.to_string_lossy().as_ref()),
             "ZED_UNREAL_ACTION": action,
-            "ZED_UNREAL_PROJECT": relative_project,
+            "ZED_UNREAL_PROJECT": (relative.as_str()),
             "ZED_UNREAL_CONFIG": config,
             "ZED_UNREAL_WORKSPACE": "$ZED_WORKTREE_ROOT",
             "ZED_UNREAL_TARGET": target
@@ -212,33 +219,32 @@ pub fn configure(
             &format!("Build {}", target.name),
             PROJECT_COMMAND,
             companion("build", &target.name),
+            false,
         );
     }
     task(
         "Refresh C++ index",
         PROJECT_COMMAND,
         companion("refresh", &selected.name),
+        true,
     );
 
-    let tidy = db.llvm.bin("clang-tidy.exe").to_string_lossy().into_owned();
-    let database = db.dir.to_string_lossy().into_owned();
     task(
         "Lint current C++ file",
         "& $env:ZED_UNREAL_TIDY -p $env:ZED_UNREAL_DB $env:ZED_UNREAL_FILE; exit $LASTEXITCODE",
         json!({
-            "ZED_UNREAL_TIDY": tidy,
-            "ZED_UNREAL_DB": database,
+            "ZED_UNREAL_TIDY": (db.llvm.bin("clang-tidy.exe").to_string_lossy().as_ref()),
+            "ZED_UNREAL_DB": (db.dir.to_string_lossy().as_ref()),
             "ZED_UNREAL_FILE": "$ZED_FILE"
         }),
+        false,
     );
     if selected.kind == "Editor" {
-        let program = launch.binary_path.as_str();
-        let descriptor = project.to_string_lossy();
-        let absolute_project: &str = &descriptor;
         task(
             "Open Unreal Editor",
             "& $env:ZED_UNREAL_EDITOR $env:ZED_UNREAL_PROJECT",
-            json!({"ZED_UNREAL_EDITOR": program, "ZED_UNREAL_PROJECT": absolute_project}),
+            json!({"ZED_UNREAL_EDITOR": (launch.binary_path.as_str()), "ZED_UNREAL_PROJECT": (project.to_string_lossy().as_ref())}),
+            false,
         );
     }
     entries(&directory.join("tasks.json"), &relative, tasks)?;
@@ -246,15 +252,12 @@ pub fn configure(
     let label = format!("{prefix} Debug {}", selected.kind);
     let build = format!("{prefix} Build {}", selected.name);
     let cwd = project.parent().unwrap().to_string_lossy().into_owned();
-    let title = label.as_str();
-    let program = launch.binary_path;
-    let args = launch.arguments;
     let debug = json!({
-        "label": title,
+        "label": (label.as_str()),
         "adapter": "CodeLLDB",
         "request": "launch",
-        "program": program,
-        "args": args,
+        "program": (launch.binary_path),
+        "args": (launch.arguments),
         "cwd": cwd,
         "build": build
     });
@@ -283,15 +286,15 @@ mod tests {
         let db = temp.path().join("Project With Spaces");
         let arg = format!("--compile-commands-dir={}", db.display());
         settings(&path, clangd, &db)?;
-        assert_eq!(configured_database(temp.path()), Some(db.clone()));
+        assert_eq!(configured_database(temp.path(), clangd), Some(db.clone()));
         let defaults: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(
             defaults["lsp"]["clangd"]["binary"]["arguments"],
-            serde_json::json!([arg, "--pch-storage=memory", "--clang-tidy=false"])
+            serde_json::json!([arg, "--pch-storage=memory", "--clang-tidy=false", "-j=4"])
         );
         fs::write(
             &path,
-            r#"{"lsp":{"clangd":{"binary":{"arguments":["-pch-storage=disk","--compile-commands-dir=old","--clang-tidy","-compile-commands-dir","old","-j=4"]}}}}"#,
+            r#"{"lsp":{"clangd":{"binary":{"arguments":["-pch-storage=disk","--compile-commands-dir=old","--clang-tidy","-compile-commands-dir","old","-j8"]}}}}"#,
         )?;
         settings(&path, clangd, &db)?;
         let updated = fs::read(&path)?;
@@ -300,7 +303,7 @@ mod tests {
         let custom: serde_json::Value = serde_json::from_slice(&updated)?;
         assert_eq!(
             custom["lsp"]["clangd"]["binary"]["arguments"],
-            serde_json::json!(["-pch-storage=disk", arg, "--clang-tidy", "-j=4"])
+            serde_json::json!(["-pch-storage=disk", arg, "--clang-tidy", "-j8"])
         );
         Ok(())
     }

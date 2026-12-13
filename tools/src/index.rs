@@ -5,15 +5,16 @@ mod model;
 mod preamble;
 
 use crate::{
-    engine::{Engine, read_json},
+    engine::Engine,
+    files::{publish, read_json},
     llvm::Llvm,
 };
 use anyhow::Result;
 pub use model::LaunchSettings;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::{
-    fs::{self, File},
-    io::{BufReader, Read},
+    fs,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -27,13 +28,23 @@ pub struct Database {
     generated: bool,
 }
 
-fn user_database(folder: &Path) -> Option<PathBuf> {
-    [folder.to_owned(), folder.join("build")]
-        .into_iter()
-        .find(|dir| database_available(dir))
-}
-
 impl Database {
+    pub fn resolve(llvm: Llvm, project: &Path, output: &Path) -> Self {
+        let folder = project.parent().unwrap();
+        let existing = [folder.to_owned(), folder.join("build")]
+            .into_iter()
+            .find(|dir| database_available(dir));
+        Self {
+            llvm,
+            generated: existing.is_none(),
+            dir: existing.unwrap_or_else(|| output.to_owned()),
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        !self.generated || generated_database_available(&self.dir, &self.llvm)
+    }
+
     pub fn prepare(
         engine: &Engine,
         project: &Path,
@@ -42,21 +53,19 @@ impl Database {
         refresh: bool,
     ) -> Result<(Self, LaunchSettings)> {
         let folder = project.parent().unwrap();
-        let output = engine.cache_dir(project).join(target).join(config);
-        let existing = user_database(folder);
-        let db = Self {
-            llvm: Llvm::resolve(engine)?,
-            generated: existing.is_none(),
-            dir: existing.unwrap_or_else(|| output.clone()),
-        };
-        let generate = db.generated && (refresh || !database_available(&db.dir));
+        let output = engine.cache_dir.join(target).join(config);
+        let db = Self::resolve(Llvm::ensure(engine)?, project, &output);
+        let generate = db.generated && (refresh || !db.available());
         let path = output.join("Launch.json");
-        let launch = if !generate && !refresh && path.is_file() {
-            read_json(&path)?
+        let launch = if !generate
+            && !refresh
+            && let Ok(launch) = read_json(&path)
+        {
+            launch
         } else {
             fs::create_dir_all(&output)?;
             let launch = db.query(engine, project, target, config, &output, generate)?;
-            fs::write(path, serde_json::to_vec(&launch)?)?;
+            publish(&path, &serde_json::to_vec(&launch)?)?;
             launch
         };
         db.configure(folder)?;
@@ -73,8 +82,7 @@ impl Database {
         generate: bool,
     ) -> Result<LaunchSettings> {
         let start = Instant::now();
-        let stage = tempfile::tempdir_in(output)?;
-        let details = stage.path().join("TargetDetails.json");
+        let details = crate::files::pending(output.join("TargetDetails.pending.json"))?;
         // GenerateClangDatabase forces -NoPCH and drops required headers.
         let mut args = vec![
             "-Mode=Query".into(),
@@ -96,14 +104,19 @@ impl Database {
         } else {
             args.push("-NoIntellisense".into());
         }
-        engine.ubt(&args, generate.then_some(self.llvm.root.as_path()))?;
+        engine.query(&args, generate.then_some(self.llvm.root.as_path()))?;
         let ubt = start.elapsed();
         let publish = Instant::now();
         let data = fs::read(details)?;
         let model: model::TargetDetails<'_> = serde_json::from_slice(&data)?;
         if generate {
-            let (files, headers, generated, units) =
-                commands::publish(&model, output, project.parent().unwrap(), engine)?;
+            let (files, headers, generated, units) = commands::publish(
+                &model,
+                output,
+                project.parent().unwrap(),
+                engine,
+                &self.llvm.bin("clang-cl.exe"),
+            )?;
             println!(
                 "{files} source commands, {headers} headers, {generated} generated files, {units} background translation units. UBT {:.2}s, database {:.2}s.",
                 ubt.as_secs_f64(),
@@ -114,46 +127,55 @@ impl Database {
     }
 }
 
-#[derive(Deserialize)]
-struct FirstCommand {
+#[derive(Deserialize, serde::Serialize)]
+struct CompileCommand {
     file: PathBuf,
     directory: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<String>,
-    arguments: Option<Vec<String>>,
+    #[serde(default)]
+    arguments: Vec<String>,
 }
 
-pub fn database_available(folder: &Path) -> bool {
-    let Ok(file) = File::open(folder.join(CDB)) else {
+impl CompileCommand {
+    fn live(&self) -> bool {
+        let args = &self.arguments;
+        self.directory.is_dir()
+            && self.directory.join(&self.file).is_file()
+            && (self.command.as_ref().is_some_and(|s| !s.trim().is_empty())
+                || (args.first().is_some_and(|tool| !tool.trim().is_empty())
+                    && args
+                        .iter()
+                        .filter_map(|a| a.strip_prefix('@'))
+                        .all(|file| self.directory.join(file).is_file())))
+    }
+}
+
+// Validate the whole JSON document without expanding all of a user's command lines.
+fn database_available(folder: &Path) -> bool {
+    let Ok(data) = fs::read(folder.join(CDB)) else {
         return false;
     };
-    let mut reader = BufReader::new(file);
-    let mut token = [0];
-    loop {
-        if reader.read_exact(&mut token).is_err() {
-            return false;
-        }
-        if !token[0].is_ascii_whitespace() {
-            break;
-        }
-    }
-    if token[0] != b'[' {
-        return false;
-    }
-    serde_json::Deserializer::from_reader(reader)
-        .into_iter::<FirstCommand>()
-        .next()
-        .and_then(Result::ok)
-        .is_some_and(|entry| {
-            entry.directory.is_dir()
-                && entry.directory.join(entry.file).is_file()
-                && (entry.command.is_some_and(|s| !s.trim().is_empty())
-                    || entry.arguments.is_some_and(|args| {
-                        !args.is_empty()
-                            && args
-                                .iter()
-                                .filter_map(|a| a.strip_prefix('@'))
-                                .all(|file| entry.directory.join(file).is_file())
-                    }))
+    let json = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    serde_json::from_slice::<Vec<&RawValue>>(json).is_ok_and(|entries| {
+        entries.iter().any(|raw| {
+            serde_json::from_str::<CompileCommand>(raw.get()).is_ok_and(|entry| entry.live())
+        })
+    })
+}
+
+fn generated_database_available(folder: &Path, llvm: &Llvm) -> bool {
+    let compiler = llvm.bin("clang-cl.exe");
+    compiler.is_file()
+        && read_json::<Vec<CompileCommand>>(&folder.join(CDB)).is_ok_and(|entries| {
+            !entries.is_empty()
+                && entries.iter().all(|entry| {
+                    entry
+                        .arguments
+                        .first()
+                        .is_some_and(|path| Path::new(path) == compiler)
+                        && entry.live()
+                })
         })
 }
 

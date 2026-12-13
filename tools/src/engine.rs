@@ -1,11 +1,17 @@
+use crate::files::read_json;
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 use std::{
     env, fs,
     hash::{DefaultHasher, Hash, Hasher},
+    io::{self, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
+    thread,
+    time::{Duration, Instant},
 };
+use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 use winreg::{
     RegKey,
     enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY},
@@ -53,13 +59,6 @@ struct Installation {
 
 const BUILD_VERSION: &str = "Engine/Build/Build.version";
 const BUILD_SCRIPT: &str = "Engine/Build/BatchFiles/Build.bat";
-const INTERMEDIATE: &str = concat!("Intermediate/Zed/", env!("CARGO_PKG_VERSION"));
-
-pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let data = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
-    let json = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
-    serde_json::from_slice(json).with_context(|| format!("Invalid JSON in {}", path.display()))
-}
 
 pub fn descriptor(input: &Path) -> Result<PathBuf> {
     let path = dunce::canonicalize(input)
@@ -124,7 +123,7 @@ fn registered_engine(id: &str) -> Option<PathBuf> {
 pub struct Engine {
     pub root: PathBuf,
     pub version: String,
-    pub changelist: u64,
+    pub cache_dir: PathBuf,
 }
 
 impl Descriptor {
@@ -161,41 +160,111 @@ impl Descriptor {
             "No native Build.bat under {}",
             root.display()
         );
+        let version = format!(
+            "{}.{}.{}",
+            ver.major_version, ver.minor_version, ver.patch_version
+        );
+        let mut key = DefaultHasher::new();
+        (&root, &version, ver.changelist, project).hash(&mut key);
+        let cache_dir = crate::files::data_dir()?
+            .join("Index")
+            .join(env!("CARGO_PKG_VERSION"))
+            .join(format!("{:016x}", key.finish()));
         Ok(Engine {
             root,
-            changelist: ver.changelist,
-            version: format!(
-                "{}.{}.{}",
-                ver.major_version, ver.minor_version, ver.patch_version
-            ),
+            version,
+            cache_dir,
         })
     }
 }
 
 impl Engine {
-    pub fn cache_dir(&self, project: &Path) -> PathBuf {
-        let mut key = DefaultHasher::new();
-        (&self.root, &self.version, self.changelist, project).hash(&mut key);
-        project
-            .parent()
-            .unwrap()
-            .join(INTERMEDIATE)
-            .join(format!("{:016x}", key.finish()))
+    pub fn cached_targets(&self) -> Option<Vec<Target>> {
+        let targets = read_json::<Targets>(&self.cache_dir.join("Targets.json"))
+            .ok()?
+            .targets;
+        (!targets.is_empty()).then_some(targets)
     }
 
-    pub fn ubt(&self, args: &[String], llvm: Option<&Path>) -> Result<()> {
-        let build = self.root.join(BUILD_SCRIPT);
-        let mut command = Command::new(build);
+    pub fn ubt(&self, args: &[String]) -> Command {
+        let mut command = Command::new(self.root.join(BUILD_SCRIPT));
+        command.args(args).arg("-WaitMutex");
+        command
+    }
+
+    pub fn query(&self, args: &[String], llvm: Option<&Path>) -> Result<()> {
+        let mut command = self.ubt(args);
         if let Some(root) = llvm {
             command.env("LLVM_PATH", root);
         }
-        let exit = command
-            .args(args)
-            .arg("-WaitMutex")
-            .status()
-            .context("Starting native UnrealBuildTool")?;
-        ensure!(exit.success(), "UnrealBuildTool exited {exit}");
-        Ok(())
+        // Installed engines share MarketplaceRules.dll across versions, but
+        // Unreal's -WaitMutex is per engine. Retry only this sharing violation.
+        let mut retried = false;
+        loop {
+            let mut output = command.output().context("Starting UnrealBuildTool query")?;
+            output.stdout.extend(output.stderr);
+            let log = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success() && !retried && wait_for_rules(&log)? {
+                retried = true;
+                continue;
+            }
+            io::stdout().write_all(&output.stdout)?;
+            if output.status.success() {
+                return Ok(());
+            }
+            let reason = log
+                .lines()
+                .find(|line| {
+                    line.contains("Unhandled exception:")
+                        || line.contains("error ")
+                        || line.starts_with("Error:")
+                })
+                .unwrap_or("See the UnrealBuildTool log");
+            bail!("UnrealBuildTool exited {}. {reason}", output.status);
+        }
+    }
+}
+
+fn wait_for_rules(log: &str) -> Result<bool> {
+    let Some(path) = log
+        .lines()
+        .filter(|line| line.contains("being used by another process"))
+        .flat_map(|line| line.split('\''))
+        .map(Path::new)
+        .find(|path| path.ends_with("MarketplaceRules.dll") && path.is_absolute())
+    else {
+        return Ok(false);
+    };
+    println!(
+        "Waiting for another Unreal process to release {}...",
+        path.display()
+    );
+    let start = Instant::now();
+    // Probe without creating or truncating the assembly.
+    loop {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+        {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(i32::cast_unsigned),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                ) =>
+            {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(120),
+                    "{} is still locked. Retry after the other Unreal job finishes.",
+                    path.display()
+                );
+                thread::sleep(Duration::from_millis(500));
+            }
+            Err(e) => return Err(e).with_context(|| format!("Checking {}", path.display())),
+        }
     }
 }
 
@@ -215,19 +284,11 @@ struct Targets {
     targets: Vec<Target>,
 }
 
-pub fn cached(engine: &Engine, project: &Path) -> Result<Option<Vec<Target>>> {
-    let path = engine.cache_dir(project).join("Targets.json");
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let targets = read_json::<Targets>(&path)?.targets;
-    Ok((!targets.is_empty()).then_some(targets))
-}
-
 pub fn query(engine: &Engine, project: &Path) -> Result<Vec<Target>> {
-    let dir = engine.cache_dir(project);
-    fs::create_dir_all(&dir)?;
-    let out = dir.join("Targets.json");
+    let dir = &engine.cache_dir;
+    // A build without a cache can query targets during an index refresh.
+    let _lock = crate::files::lock(&dir.join("Targets.lock"))?;
+    let out = crate::files::pending(dir.join("Targets.pending.json"))?;
     let mut args = vec![
         "-Mode=QueryTargets".into(),
         format!("-Project={}", project.display()),
@@ -235,16 +296,17 @@ pub fn query(engine: &Engine, project: &Path) -> Result<Vec<Target>> {
         "-IncludeAllTargets".into(),
         "-DontIncludeParentAssembly".into(),
     ];
-    engine.ubt(&args, None)?;
+    engine.query(&args, None)?;
     let mut targets = read_json::<Targets>(&out)?.targets;
     if targets.is_empty() {
         // Content-only projects inherit engine targets.
         args.pop();
         args.push("-DontIncludeProgramTargets".into());
-        engine.ubt(&args, None)?;
+        engine.query(&args, None)?;
         targets = read_json::<Targets>(&out)?.targets;
     }
     ensure!(!targets.is_empty(), "UnrealBuildTool reported no targets");
+    out.persist(dir.join("Targets.json"))?;
     Ok(targets)
 }
 

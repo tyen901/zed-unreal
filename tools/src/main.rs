@@ -1,6 +1,8 @@
 mod descriptor_server;
 mod engine;
+mod files;
 mod index;
+mod job;
 mod llvm;
 mod workspace;
 
@@ -14,6 +16,8 @@ enum Action {
     Serve,
     Configure,
     Info,
+    /// Install or locate the engine's preferred LLVM.
+    InstallLlvm,
     Build,
     Refresh,
 }
@@ -66,11 +70,12 @@ fn workspace_root(requested: Option<&Path>, project: &Path) -> Result<PathBuf> {
 fn main() -> Result<()> {
     let args = Args::parse();
     if matches!(args.action, Action::Serve) {
+        job::own_children()?;
         return descriptor_server::serve(&args);
     }
 
     let project = engine::descriptor(&args.project)?;
-    let descriptor: engine::Descriptor = engine::read_json(&project)?;
+    let descriptor: engine::Descriptor = files::read_json(&project)?;
     let engine = descriptor.engine(&project, args.engine.as_deref())?;
     println!(
         "{}: UE {} at {}",
@@ -82,33 +87,42 @@ fn main() -> Result<()> {
         for module in descriptor.modules {
             println!("module: {} ({})", module.name, module.kind);
         }
-        if let Some(targets) = engine::cached(&engine, &project)? {
+        if let Some(targets) = engine.cached_targets() {
             for target in targets {
                 println!("target: {} ({})", target.name, target.kind);
             }
         }
         return Ok(());
     }
+    if matches!(args.action, Action::InstallLlvm) {
+        let llvm = llvm::Llvm::ensure(&engine)?;
+        println!("LLVM {} at {}", llvm.version, llvm.root.display());
+        return Ok(());
+    }
 
     let config = args.config.as_deref().unwrap_or("Development");
     let refresh = matches!(args.action, Action::Refresh);
-    let targets = if !refresh && let Some(cached) = engine::cached(&engine, &project)? {
+    if matches!(args.action, Action::Configure | Action::Refresh) {
+        job::replace_index(&project)?;
+    }
+    let targets = if !refresh && let Some(cached) = engine.cached_targets() {
         cached
     } else {
         query(&engine, &project)?
     };
     let target = pick(&targets, args.target.as_deref())?;
     if matches!(args.action, Action::Build) {
-        return engine.ubt(
-            &[
+        let exit = engine
+            .ubt(&[
                 target.name.clone(),
                 "Win64".into(),
                 config.into(),
                 format!("-Project={}", project.display()),
                 "-NoHotReloadFromIDE".into(),
-            ],
-            None,
-        );
+            ])
+            .status()?;
+        ensure!(exit.success(), "UnrealBuildTool exited {exit}");
+        return Ok(());
     }
 
     let root = workspace_root(args.workspace.as_deref(), &project)?;

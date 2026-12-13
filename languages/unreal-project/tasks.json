@@ -20,6 +20,7 @@
   },
   {
     "label": "Unreal: Refresh C++ index",
+    "allow_concurrent_runs": true,
     "command": "$ErrorActionPreference='Stop'; $z=Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"; while($z -and $z.Name -ine 'Zed.exe') { $z=Get-CimInstance Win32_Process -Filter (\"ProcessId=\"+$z.ParentProcessId) }; $data=Join-Path $env:LOCALAPPDATA 'Zed'; if($z.CommandLine -match '(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|([^\\s]+))'){ $data=$Matches[1]+$Matches[2] }; & (Join-Path $data 'extensions/installed/unreal-engine-workspace/tools/target/release/zed-unreal.exe') $env:ZED_UNREAL_ACTION; exit $LASTEXITCODE",
     "cwd": "$ZED_DIRNAME",
     "env": {
