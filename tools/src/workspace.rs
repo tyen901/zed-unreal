@@ -50,7 +50,12 @@ fn set(object: &CstObject, key: &str, value: Value) {
     }
 }
 
-fn entries(path: &Path, project: &str, mut wanted: BTreeMap<String, Value>) -> Result<()> {
+fn entries(
+    path: &Path,
+    prefix: &str,
+    project: &str,
+    mut wanted: BTreeMap<String, Value>,
+) -> Result<()> {
     edit(path, "[]\n", |doc| {
         let array = doc
             .array_value()
@@ -79,11 +84,19 @@ fn entries(path: &Path, project: &str, mut wanted: BTreeMap<String, Value>) -> R
                     }
                     set(&object, &key, value);
                 }
-            } else if existing["command"] == PROJECT_COMMAND
-                && existing["env"]["ZED_UNREAL_ACTION"] == "build"
-                && existing["env"]["ZED_UNREAL_PROJECT"] == project
-            {
-                object.remove();
+            } else if let Some(title) = label.strip_prefix(prefix) {
+                let (task, action) = match title {
+                    " Build and Run Game" => (&existing, "run-game"),
+                    _ if title.starts_with(" Build ") => (&existing, "build"),
+                    _ if title.starts_with(" Debug ") => (&existing["build"], "rebuild"),
+                    _ => continue,
+                };
+                if task["command"] == PROJECT_COMMAND
+                    && task["env"]["ZED_UNREAL_ACTION"] == action
+                    && task["env"]["ZED_UNREAL_PROJECT"] == project
+                {
+                    object.remove();
+                }
             }
         }
         for value in wanted.into_values() {
@@ -181,6 +194,19 @@ fn settings(path: &Path, clangd: &Path, db: &Path) -> Result<()> {
     })
 }
 
+fn task_definition(label: &str, command: &str, env: Value) -> Value {
+    json!({
+        "label": label,
+        "command": command,
+        "cwd": "$ZED_WORKTREE_ROOT",
+        "env": env,
+        "shell": {"program": "powershell.exe"},
+        "save": "all",
+        "reveal": "always",
+        "show_command": false
+    })
+}
+
 pub fn configure(
     root: &Path,
     project: &Path,
@@ -201,16 +227,7 @@ pub fn configure(
     let mut tasks = BTreeMap::new();
     let mut task = |title: &str, command: &str, env: Value, replace: bool| {
         let label = format!("{prefix} {title}");
-        let mut definition = json!({
-            "label": (label.as_str()),
-            "command": command,
-            "cwd": "$ZED_WORKTREE_ROOT",
-            "env": env,
-            "shell": {"program": "powershell.exe"},
-            "save": "all",
-            "reveal": "always",
-            "show_command": false
-        });
+        let mut definition = task_definition(&label, command, env);
         if replace && let Value::Object(fields) = &mut definition {
             fields.push(("allow_concurrent_runs".into(), true.into()));
         }
@@ -255,32 +272,45 @@ pub fn configure(
     );
     if selected.kind == "Editor" {
         task(
+            "Build and Run Game",
+            PROJECT_COMMAND,
+            companion("run-game", &selected.name),
+            false,
+        );
+        task(
             "Open Unreal Editor",
             "& $env:ZED_UNREAL_EDITOR $env:ZED_UNREAL_PROJECT",
             json!({"ZED_UNREAL_EDITOR": (launch.binary_path.as_str()), "ZED_UNREAL_PROJECT": (project.to_string_lossy().as_ref())}),
             false,
         );
     }
-    entries(&directory.join("tasks.json"), &relative, tasks)?;
+    entries(&directory.join("tasks.json"), &prefix, &relative, tasks)?;
 
-    let label = format!("{prefix} Debug {}", selected.kind);
-    let build = format!("{prefix} Build {}", selected.name);
-    let cwd = project.parent().unwrap().to_string_lossy().into_owned();
-    let debug = json!({
-        "label": (label.as_str()),
-        "adapter": "CodeLLDB",
-        "initCommands": [DISABLE_JIT],
-        "request": "launch",
-        "program": (launch.binary_path),
-        "args": (launch.arguments),
-        "cwd": cwd,
-        "build": build
-    });
-    entries(
-        &directory.join("debug.json"),
-        &relative,
-        BTreeMap::from([(label, debug)]),
-    )?;
+    let mut launches = BTreeMap::new();
+    let mut debug = |kind: &str, args: Vec<String>| {
+        let label = format!("{prefix} Debug {kind}");
+        let build = task_definition(
+            &format!("{prefix} Rebuild {}", selected.name),
+            PROJECT_COMMAND,
+            companion("rebuild", &selected.name),
+        );
+        let definition = json!({
+            "label": (label.as_str()),
+            "adapter": "CodeLLDB",
+            "initCommands": [DISABLE_JIT],
+            "request": "launch",
+            "program": (launch.binary_path.as_str()),
+            "args": args,
+            "cwd": (project.parent().unwrap().to_string_lossy().as_ref()),
+            "build": build
+        });
+        launches.insert(label, definition);
+    };
+    if selected.kind == "Editor" {
+        debug("Game (Editor)", launch.game_arguments());
+    }
+    debug(&selected.kind, launch.arguments);
+    entries(&directory.join("debug.json"), &prefix, &relative, launches)?;
     settings(
         &directory.join("settings.json"),
         &db.llvm.bin("clangd.exe"),
@@ -291,6 +321,87 @@ pub fn configure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_embeds_rebuilds_and_keeps_game_launch_separate() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let project = root.join("Orbit.uproject");
+        let db = Database::resolve(
+            crate::llvm::Llvm {
+                root: root.join("LLVM"),
+                version: semver::Version::new(20, 1, 8),
+            },
+            &project,
+            &root.join("Index"),
+        );
+        let editor = Target {
+            name: "OrbitEditor".into(),
+            kind: "Editor".into(),
+            is_default: Some(true),
+        };
+        let refresh = |config| {
+            let launch = LaunchSettings {
+                binary_path: "UnrealEditor.exe".into(),
+                arguments: vec!["Orbit.uproject".into(), "-log".into()],
+            };
+            configure(
+                root,
+                &project,
+                launch,
+                std::slice::from_ref(&editor),
+                &editor,
+                config,
+                &db,
+            )
+        };
+        let debug = root.join(".zed/debug.json");
+        fs::create_dir(root.join(".zed"))?;
+        fs::write(
+            &debug,
+            r#"[{
+            "label": "Unreal: Orbit / Debug Editor",
+            "build": "Unreal: Orbit / Build OrbitEditor",
+            "initCommands": ["settings set plugin.jit-loader.gdb.enable on"]
+        }]"#,
+        )?;
+        refresh("Development")?;
+        let tasks: Vec<serde_json::Value> = crate::files::read_json(&root.join(".zed/tasks.json"))?;
+        let run = tasks
+            .iter()
+            .find(|task| task["label"] == "Unreal: Orbit / Build and Run Game")
+            .unwrap();
+        assert_eq!(run["env"]["ZED_UNREAL_ACTION"], "run-game");
+        assert_eq!(run["env"]["ZED_UNREAL_TARGET"], "OrbitEditor");
+        assert_eq!(run["env"]["ZED_UNREAL_CONFIG"], "Development");
+        let launches: Vec<serde_json::Value> = crate::files::read_json(&debug)?;
+        assert_eq!(launches.len(), 2);
+        assert_eq!(
+            launches[0]["initCommands"][0],
+            "settings set plugin.jit-loader.gdb.enable on"
+        );
+        assert_eq!(
+            launches[0]["args"],
+            serde_json::json!(["Orbit.uproject", "-log"])
+        );
+        assert_eq!(
+            launches[1]["args"],
+            serde_json::json!(["Orbit.uproject", "-log", "-game"])
+        );
+        for launch in &launches {
+            let build = &launch["build"];
+            assert_eq!(build["command"], PROJECT_COMMAND);
+            assert_eq!(build["save"], "all");
+            assert_eq!(build["env"]["ZED_UNREAL_ACTION"], "rebuild");
+            assert_eq!(build["env"]["ZED_UNREAL_TARGET"], "OrbitEditor");
+            assert_eq!(build["env"]["ZED_UNREAL_CONFIG"], "Development");
+        }
+        refresh("DebugGame")?;
+        let updated: Vec<serde_json::Value> = crate::files::read_json(&debug)?;
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0]["build"]["env"]["ZED_UNREAL_CONFIG"], "DebugGame");
+        Ok(())
+    }
 
     #[test]
     fn open_files_use_native_preambles_and_respect_user_options() -> Result<()> {

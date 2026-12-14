@@ -19,6 +19,10 @@ enum Action {
     /// Install or locate the engine's preferred LLVM.
     InstallLlvm,
     Build,
+    /// Force a full rebuild of the target before debugging.
+    Rebuild,
+    /// Build the editor target and run the uncooked game without a debugger.
+    RunGame,
     Refresh,
 }
 
@@ -111,17 +115,36 @@ fn main() -> Result<()> {
         query(&engine, &project)?
     };
     let target = pick(&targets, args.target.as_deref())?;
-    if matches!(args.action, Action::Build) {
-        let exit = engine
-            .ubt(&[
-                target.name.clone(),
-                "Win64".into(),
-                config.into(),
-                format!("-Project={}", project.display()),
-                "-NoHotReloadFromIDE".into(),
-            ])
-            .status()?;
+    if matches!(
+        args.action,
+        Action::Build | Action::Rebuild | Action::RunGame
+    ) {
+        let run_game = matches!(args.action, Action::RunGame);
+        ensure!(
+            !run_game || target.kind == "Editor",
+            "Run Game requires an editor target"
+        );
+        let mut build = engine.ubt(&[
+            target.name.clone(),
+            "Win64".into(),
+            config.into(),
+            format!("-Project={}", project.display()),
+            "-NoHotReloadFromIDE".into(),
+        ]);
+        if matches!(args.action, Action::Rebuild) {
+            build.arg("-Rebuild");
+        }
+        let exit = build.status()?;
         ensure!(exit.success(), "UnrealBuildTool exited {exit}");
+        if run_game {
+            let launch =
+                index::LaunchSettings::load(&engine, &project, &target.name, config, false, None)?;
+            let exit = std::process::Command::new(&launch.binary_path)
+                .current_dir(project.parent().unwrap())
+                .args(launch.game_arguments())
+                .status()?;
+            ensure!(exit.success(), "Unreal Editor exited {exit}");
+        }
         return Ok(());
     }
 

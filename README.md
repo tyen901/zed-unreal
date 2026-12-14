@@ -17,8 +17,9 @@ After editing the extension, run **zed: rebuild dev extension**. The build also 
 ## Build and debug
 
 - Press **Alt+Shift+T** and pick your editor build task, such as **Build OrbitEditor**. The default is Win64 Development.
-- Set a breakpoint in C++, press **F4** and select **Debug Editor**. [Zed](https://zed.dev/docs/debugger#build-tasks) runs the matching build task, then launches the project under CodeLLDB.
-- **Open Unreal Editor** launches without debugging.
+- Choose **Build and Run Game** from the task picker or beside `FileVersion` in the `.uproject`. This builds the editor target incrementally and launches the standalone game without a debugger (`UnrealEditor.exe <project> -game`). No cooking or packaging is needed.
+- Set a breakpoint in C++, press **F4** and select **Debug Editor** or **Debug Game (Editor)**. [Zed](https://zed.dev/docs/debugger#build-tasks) saves all files and forces a full UnrealBuildTool rebuild (`-Rebuild`) before each launch. CodeLLDB starts only if the rebuild succeeds.
+- **Open Unreal Editor** still opens the editor without building or debugging.
 
 Generated launches disable LLDB's GDB JIT loader because its internal breakpoint can stall Unreal during NVIDIA shader compilation. Native C++ breakpoints and watchpoints still work. If you need JIT-generated symbols, change `settings set plugin.jit-loader.gdb.enable off` to `settings set plugin.jit-loader.gdb.enable on` in `.zed/debug.json`. Refresh preserves this choice.
 

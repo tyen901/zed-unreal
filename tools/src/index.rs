@@ -56,31 +56,46 @@ impl Database {
         let output = engine.cache_dir.join(target).join(config);
         let db = Self::resolve(Llvm::ensure(engine)?, project, &output);
         let generate = db.generated && (refresh || !db.available());
-        let path = output.join("Launch.json");
-        let launch = if !generate
-            && !refresh
-            && let Ok(launch) = read_json(&path)
-        {
-            launch
-        } else {
-            fs::create_dir_all(&output)?;
-            let launch = db.query(engine, project, target, config, &output, generate)?;
-            publish(&path, &serde_json::to_vec(&launch)?)?;
-            launch
-        };
+        let launch = LaunchSettings::load(
+            engine,
+            project,
+            target,
+            config,
+            refresh,
+            generate.then_some(&db.llvm),
+        )?;
         db.configure(folder)?;
         Ok((db, launch))
     }
+}
 
-    fn query(
-        &self,
+impl LaunchSettings {
+    pub fn game_arguments(&self) -> Vec<String> {
+        let mut args = self.arguments.clone();
+        if !args.iter().any(|arg| arg.eq_ignore_ascii_case("-game")) {
+            args.push("-game".into());
+        }
+        args
+    }
+
+    pub fn load(
         engine: &Engine,
         project: &Path,
         target: &str,
         config: &str,
-        output: &Path,
-        generate: bool,
-    ) -> Result<LaunchSettings> {
+        refresh: bool,
+        generate: Option<&Llvm>,
+    ) -> Result<Self> {
+        let output = engine.cache_dir.join(target).join(config);
+        let path = output.join("Launch.json");
+        if generate.is_none()
+            && !refresh
+            && let Ok(launch) = read_json(&path)
+        {
+            return Ok(launch);
+        }
+        // Run Game can query launch details while an index refresh is in progress.
+        let _lock = crate::files::lock(&output.join("TargetDetails.lock"))?;
         let start = Instant::now();
         let details = crate::files::pending(output.join("TargetDetails.pending.json"))?;
         // GenerateClangDatabase forces -NoPCH and drops required headers.
@@ -94,35 +109,36 @@ impl Database {
             format!("-OutputPath={}", details.display()),
             format!("-LogDirectory={}", output.display()),
         ];
-        if generate {
+        if let Some(llvm) = generate {
             args.extend([
                 "-Compiler=Clang".into(),
-                format!("-CompilerVersion={}", self.llvm.version),
+                format!("-CompilerVersion={}", llvm.version),
                 "-NoVFS".into(),
                 "-IncludeHeaders".into(),
             ]);
         } else {
             args.push("-NoIntellisense".into());
         }
-        engine.query(&args, generate.then_some(self.llvm.root.as_path()))?;
+        engine.query(&args, generate.map(|llvm| llvm.root.as_path()))?;
         let ubt = start.elapsed();
-        let publish = Instant::now();
+        let publish_start = Instant::now();
         let data = fs::read(details)?;
         let model: model::TargetDetails<'_> = serde_json::from_slice(&data)?;
-        if generate {
+        if let Some(llvm) = generate {
             let (files, headers, generated, units) = commands::publish(
                 &model,
-                output,
+                &output,
                 project.parent().unwrap(),
                 engine,
-                &self.llvm.bin("clang-cl.exe"),
+                &llvm.bin("clang-cl.exe"),
             )?;
             println!(
                 "{files} source commands, {headers} headers, {generated} generated files, {units} background translation units. UBT {:.2}s, database {:.2}s.",
                 ubt.as_secs_f64(),
-                publish.elapsed().as_secs_f64()
+                publish_start.elapsed().as_secs_f64()
             );
         }
+        publish(&path, &serde_json::to_vec(&model.launch_settings)?)?;
         Ok(model.launch_settings)
     }
 }
