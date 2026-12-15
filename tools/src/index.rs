@@ -72,9 +72,7 @@ impl Database {
 impl LaunchSettings {
     pub fn game_arguments(&self) -> Vec<String> {
         let mut args = self.arguments.clone();
-        if !args.iter().any(|arg| arg.eq_ignore_ascii_case("-game")) {
-            args.push("-game".into());
-        }
+        args.push("-game".into());
         args
     }
 

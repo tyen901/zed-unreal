@@ -50,52 +50,24 @@ fn set(object: &CstObject, key: &str, value: Value) {
     }
 }
 
-fn entries(
-    path: &Path,
-    prefix: &str,
-    project: &str,
-    mut wanted: BTreeMap<String, Value>,
-) -> Result<()> {
+fn entries(path: &Path, mut wanted: BTreeMap<String, Value>) -> Result<()> {
     edit(path, "[]\n", |doc| {
         let array = doc
             .array_value()
             .context("Zed tasks and launch configs must be arrays")?;
         for object in array.elements().into_iter().filter_map(|n| n.as_object()) {
-            let Some(existing) = object.to_serde_value() else {
+            let Some(label) = object
+                .get("label")
+                .and_then(|prop| prop.value()?.as_string_lit())
+            else {
                 continue;
             };
-            let Some(label) = existing["label"].as_str() else {
+            let Some(Value::Object(fields)) = wanted.remove(&label.decoded_value()?) else {
                 continue;
             };
-            if let Some(Value::Object(fields)) = wanted.remove(label) {
-                for (key, value) in fields {
-                    if key == "initCommands"
-                        && let Some(commands) = object.array_value(&key)
-                    {
-                        let configured = commands
-                            .elements()
-                            .into_iter()
-                            .filter_map(|node| node.as_string_lit()?.decoded_value().ok())
-                            .any(|cmd| cmd.contains("plugin.jit-loader.gdb.enable"));
-                        if !configured {
-                            commands.insert(0, DISABLE_JIT.into());
-                        }
-                        continue;
-                    }
+            for (key, value) in fields {
+                if key != "initCommands" {
                     set(&object, &key, value);
-                }
-            } else if let Some(title) = label.strip_prefix(prefix) {
-                let (task, action) = match title {
-                    " Build and Run Game" => (&existing, "run-game"),
-                    _ if title.starts_with(" Build ") => (&existing, "build"),
-                    _ if title.starts_with(" Debug ") => (&existing["build"], "rebuild"),
-                    _ => continue,
-                };
-                if task["command"] == PROJECT_COMMAND
-                    && task["env"]["ZED_UNREAL_ACTION"] == action
-                    && task["env"]["ZED_UNREAL_PROJECT"] == project
-                {
-                    object.remove();
                 }
             }
         }
@@ -284,7 +256,7 @@ pub fn configure(
             false,
         );
     }
-    entries(&directory.join("tasks.json"), &prefix, &relative, tasks)?;
+    entries(&directory.join("tasks.json"), tasks)?;
 
     let mut launches = BTreeMap::new();
     let mut debug = |kind: &str, args: Vec<String>| {
@@ -310,7 +282,7 @@ pub fn configure(
         debug("Game (Editor)", launch.game_arguments());
     }
     debug(&selected.kind, launch.arguments);
-    entries(&directory.join("debug.json"), &prefix, &relative, launches)?;
+    entries(&directory.join("debug.json"), launches)?;
     settings(
         &directory.join("settings.json"),
         &db.llvm.bin("clangd.exe"),
@@ -323,7 +295,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refresh_embeds_rebuilds_and_keeps_game_launch_separate() -> Result<()> {
+    fn editor_and_game_launches_rebuild_the_selected_target() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let project = root.join("Orbit.uproject");
@@ -356,15 +328,7 @@ mod tests {
             )
         };
         let debug = root.join(".zed/debug.json");
-        fs::create_dir(root.join(".zed"))?;
-        fs::write(
-            &debug,
-            r#"[{
-            "label": "Unreal: Orbit / Debug Editor",
-            "build": "Unreal: Orbit / Build OrbitEditor",
-            "initCommands": ["settings set plugin.jit-loader.gdb.enable on"]
-        }]"#,
-        )?;
+
         refresh("Development")?;
         let tasks: Vec<serde_json::Value> = crate::files::read_json(&root.join(".zed/tasks.json"))?;
         let run = tasks
@@ -376,10 +340,7 @@ mod tests {
         assert_eq!(run["env"]["ZED_UNREAL_CONFIG"], "Development");
         let launches: Vec<serde_json::Value> = crate::files::read_json(&debug)?;
         assert_eq!(launches.len(), 2);
-        assert_eq!(
-            launches[0]["initCommands"][0],
-            "settings set plugin.jit-loader.gdb.enable on"
-        );
+        assert_eq!(launches[0]["initCommands"][0], DISABLE_JIT);
         assert_eq!(
             launches[0]["args"],
             serde_json::json!(["Orbit.uproject", "-log"])
@@ -396,9 +357,14 @@ mod tests {
             assert_eq!(build["env"]["ZED_UNREAL_TARGET"], "OrbitEditor");
             assert_eq!(build["env"]["ZED_UNREAL_CONFIG"], "Development");
         }
+        let mut custom = launches;
+        custom[0]["initCommands"] =
+            serde_json::json!(["settings set plugin.jit-loader.gdb.enable on"]);
+        fs::write(&debug, serde_json::to_vec(&custom)?)?;
         refresh("DebugGame")?;
         let updated: Vec<serde_json::Value> = crate::files::read_json(&debug)?;
         assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0]["initCommands"], custom[0]["initCommands"]);
         assert_eq!(updated[0]["build"]["env"]["ZED_UNREAL_CONFIG"], "DebugGame");
         Ok(())
     }
