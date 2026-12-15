@@ -22,8 +22,8 @@ use windows_sys::Win32::{
 
 pub const CANCELLED: i32 = ERROR_CANCELLED.cast_signed();
 
-// The descriptor server owns its configure children. Each index process also
-// joins a project job so a terminal refresh can supersede that entire subtree.
+// The descriptor server owns its children. Each index process also joins a
+// project job so a new reindex can supersede that entire subtree.
 pub fn own_children() -> Result<()> {
     attach(create(None)?.0)
 }

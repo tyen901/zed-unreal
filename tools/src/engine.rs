@@ -168,7 +168,7 @@ impl Descriptor {
         (&root, &version, ver.changelist, project).hash(&mut key);
         let cache_dir = crate::files::data_dir()?
             .join("Index")
-            .join(env!("CARGO_PKG_VERSION"))
+            .join(env!("EXTENSION_VERSION"))
             .join(format!("{:016x}", key.finish()));
         Ok(Engine {
             root,
@@ -257,7 +257,7 @@ fn wait_for_rules(log: &str) -> Result<bool> {
                 ) =>
             {
                 ensure!(
-                    start.elapsed() < Duration::from_secs(120),
+                    start.elapsed() < Duration::from_mins(2),
                     "{} is still locked. Retry after the other Unreal job finishes.",
                     path.display()
                 );

@@ -70,12 +70,6 @@ impl Database {
 }
 
 impl LaunchSettings {
-    pub fn game_arguments(&self) -> Vec<String> {
-        let mut args = self.arguments.clone();
-        args.push("-game".into());
-        args
-    }
-
     pub fn load(
         engine: &Engine,
         project: &Path,
@@ -92,7 +86,7 @@ impl LaunchSettings {
         {
             return Ok(launch);
         }
-        // Run Game can query launch details while an index refresh is in progress.
+        // Launches and reindexing share the pending target details file.
         let _lock = crate::files::lock(&output.join("TargetDetails.lock"))?;
         let start = Instant::now();
         let details = crate::files::pending(output.join("TargetDetails.pending.json"))?;

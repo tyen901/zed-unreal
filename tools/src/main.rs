@@ -4,33 +4,33 @@ mod files;
 mod index;
 mod job;
 mod llvm;
+mod profile;
 mod workspace;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
-use engine::{pick, query};
-use std::path::{Path, PathBuf};
+use engine::{Engine, Target};
+use profile::{Configuration, Mode, Profile};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-#[derive(Clone, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 enum Action {
     Serve,
     Configure,
+    Refresh,
     Info,
-    /// Install or locate the engine's preferred LLVM.
     InstallLlvm,
     Build,
-    /// Force a full rebuild of the target before debugging.
     Rebuild,
-    /// Build the editor target and run the uncooked game without a debugger.
+    RunEditor,
     RunGame,
-    Refresh,
 }
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Use UnrealBuildTool and clangd in a native Zed workspace"
-)]
+#[command(version = env!("EXTENSION_VERSION"), about = "Build and launch Unreal projects from Zed")]
 struct Args {
     #[arg(value_enum)]
     action: Action,
@@ -38,21 +38,18 @@ struct Args {
     #[arg(long, env = "ZED_UNREAL_PROJECT", default_value = ".")]
     project: PathBuf,
     /// Zed worktree root (defaults to the project directory).
-    #[arg(long, env = "ZED_UNREAL_WORKSPACE")]
+    #[arg(long)]
     workspace: Option<PathBuf>,
-    /// Explicit engine root for an unregistered source build.
     #[arg(long, env = "UE_ENGINE_ROOT")]
     engine: Option<PathBuf>,
-    /// UBT target (defaults to the editor target).
     #[arg(long, env = "ZED_UNREAL_TARGET")]
     target: Option<String>,
-    #[arg(
-        long,
-        env = "ZED_UNREAL_CONFIG",
-        value_parser = ["Debug", "DebugGame", "Development", "Test", "Shipping"],
-        ignore_case = true
-    )]
-    config: Option<String>,
+    /// Select a configuration when generating the workspace.
+    #[arg(long, value_enum, ignore_case = true)]
+    config: Option<Configuration>,
+    /// Launch using the existing binaries.
+    #[arg(long)]
+    no_build: bool,
 }
 
 fn workspace_root(requested: Option<&Path>, project: &Path) -> Result<PathBuf> {
@@ -71,6 +68,71 @@ fn workspace_root(requested: Option<&Path>, project: &Path) -> Result<PathBuf> {
     Ok(root)
 }
 
+struct Project<'a> {
+    engine: &'a Engine,
+    path: &'a Path,
+    target: &'a Target,
+    profile: Profile,
+}
+
+impl Project<'_> {
+    fn build(&self, rebuild: bool) -> Result<()> {
+        let mut build = self.engine.ubt(&[
+            self.target.name.clone(),
+            "Win64".into(),
+            self.profile.configuration.name().into(),
+            format!("-Project={}", self.path.display()),
+            "-NoHotReloadFromIDE".into(),
+        ]);
+        if rebuild {
+            build.arg("-Rebuild");
+        }
+        let exit = build.status()?;
+        ensure!(exit.success(), "UnrealBuildTool exited {exit}");
+        Ok(())
+    }
+
+    fn run(&self, mode: Mode, no_build: bool) -> Result<()> {
+        ensure!(
+            self.target.kind == "Editor",
+            "Launching an uncooked project requires an editor target"
+        );
+        if !no_build {
+            self.build(false)?;
+        }
+        let launch = index::LaunchSettings::load(
+            self.engine,
+            self.path,
+            &self.target.name,
+            self.profile.configuration.name(),
+            false,
+            None,
+        )?;
+        let mut command = Command::new(&launch.binary_path);
+        command
+            .current_dir(&self.engine.root)
+            .args(self.profile.arguments(&launch, mode));
+        if no_build {
+            // Override Unreal's Force Compilation at Startup preference.
+            command.arg("-SkipCompile");
+        }
+        let exit = command
+            .status()
+            .with_context(|| format!("Launching {}", launch.binary_path))?;
+        ensure!(exit.success(), "Unreal Editor exited {exit}");
+        Ok(())
+    }
+
+    fn configure(&self, root: &Path, refresh: bool) -> Result<()> {
+        let config = self.profile.configuration.name();
+        let (db, launch) =
+            index::Database::prepare(self.engine, self.path, &self.target.name, config, refresh)?;
+        workspace::configure(root, self, &launch, &db)?;
+        println!("{} ({config}), {}", self.target.name, db.dir.display());
+        Ok(())
+    }
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     if matches!(args.action, Action::Serve) {
@@ -78,79 +140,57 @@ fn main() -> Result<()> {
         return descriptor_server::serve(&args);
     }
 
-    let project = engine::descriptor(&args.project)?;
-    let descriptor: engine::Descriptor = files::read_json(&project)?;
-    let engine = descriptor.engine(&project, args.engine.as_deref())?;
+    let path = engine::descriptor(&args.project)?;
+    let descriptor: engine::Descriptor = files::read_json(&path)?;
+    let engine = descriptor.engine(&path, args.engine.as_deref())?;
     println!(
         "{}: UE {} at {}",
-        project.display(),
+        path.display(),
         engine.version,
         engine.root.display()
     );
-    if matches!(args.action, Action::Info) {
-        for module in descriptor.modules {
-            println!("module: {} ({})", module.name, module.kind);
-        }
-        if let Some(targets) = engine.cached_targets() {
-            for target in targets {
-                println!("target: {} ({})", target.name, target.kind);
-            }
-        }
-        return Ok(());
-    }
     if matches!(args.action, Action::InstallLlvm) {
         let llvm = llvm::Llvm::ensure(&engine)?;
         println!("LLVM {} at {}", llvm.version, llvm.root.display());
         return Ok(());
     }
-
-    let config = args.config.as_deref().unwrap_or("Development");
+    let mut profile = Profile::load(&path)?;
+    if let Some(config) = args.config {
+        profile.configuration = config;
+    }
+    if matches!(args.action, Action::Info) {
+        println!("configuration: {}", profile.configuration.name());
+        for module in descriptor.modules {
+            println!("module: {} ({})", module.name, module.kind);
+        }
+        for target in engine.cached_targets().unwrap_or_default() {
+            println!("target: {} ({})", target.name, target.kind);
+        }
+        return Ok(());
+    }
     let refresh = matches!(args.action, Action::Refresh);
     if matches!(args.action, Action::Configure | Action::Refresh) {
-        job::replace_index(&project)?;
+        job::replace_index(&path)?;
     }
     let targets = if !refresh && let Some(cached) = engine.cached_targets() {
         cached
     } else {
-        query(&engine, &project)?
+        engine::query(&engine, &path)?
     };
-    let target = pick(&targets, args.target.as_deref())?;
-    if matches!(
-        args.action,
-        Action::Build | Action::Rebuild | Action::RunGame
-    ) {
-        let run_game = matches!(args.action, Action::RunGame);
-        ensure!(
-            !run_game || target.kind == "Editor",
-            "Run Game requires an editor target"
-        );
-        let mut build = engine.ubt(&[
-            target.name.clone(),
-            "Win64".into(),
-            config.into(),
-            format!("-Project={}", project.display()),
-            "-NoHotReloadFromIDE".into(),
-        ]);
-        if matches!(args.action, Action::Rebuild) {
-            build.arg("-Rebuild");
+    let project = Project {
+        engine: &engine,
+        path: &path,
+        target: engine::pick(&targets, args.target.as_deref())?,
+        profile,
+    };
+    match args.action {
+        Action::Build => project.build(false),
+        Action::Rebuild => project.build(true),
+        Action::RunEditor => project.run(Mode::Editor, args.no_build),
+        Action::RunGame => project.run(Mode::Game, args.no_build),
+        Action::Configure | Action::Refresh => {
+            project.configure(&workspace_root(args.workspace.as_deref(), &path)?, refresh)
         }
-        let exit = build.status()?;
-        ensure!(exit.success(), "UnrealBuildTool exited {exit}");
-        if run_game {
-            let launch =
-                index::LaunchSettings::load(&engine, &project, &target.name, config, false, None)?;
-            let exit = std::process::Command::new(&launch.binary_path)
-                .current_dir(project.parent().unwrap())
-                .args(launch.game_arguments())
-                .status()?;
-            ensure!(exit.success(), "Unreal Editor exited {exit}");
-        }
-        return Ok(());
+        Action::Serve | Action::Info | Action::InstallLlvm => unreachable!(),
     }
-
-    let root = workspace_root(args.workspace.as_deref(), &project)?;
-    let (db, launch) = index::Database::prepare(&engine, &project, &target.name, config, refresh)?;
-    workspace::configure(&root, &project, launch, &targets, target, config, &db)?;
-    println!("{} ({config}), {}", target.name, db.dir.display());
-    Ok(())
 }

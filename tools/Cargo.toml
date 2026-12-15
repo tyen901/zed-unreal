@@ -1,6 +1,5 @@
 [package]
 name = "zed-unreal"
-version = "0.4.0"
 edition = "2024"
 publish = false
 
@@ -23,6 +22,9 @@ lsp-types = "0.95.1"
 lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
+
+[build-dependencies]
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [lints.clippy]
 all = "deny"

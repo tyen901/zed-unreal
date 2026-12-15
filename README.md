@@ -1,40 +1,53 @@
 # Unreal Engine for Zed
 
-Build, debug and navigate Unreal C++ projects on Windows.
+Build, run and debug Unreal C++ projects on Windows. Requires Zed, Rust, Visual Studio C++ tools and Unreal Engine 5.8 or later.
 
 ## Setup
 
-1. Install Zed, Rust, Visual Studio C++ tools and Unreal Engine 5.8 or later.
-2. Clone this repository. In Zed, run **zed: install dev extension** and select the folder containing `extension.toml`.
-3. Open and trust your project folder. Open the `.uproject` and choose **Generate**. If setup fails, choose **Retry** to run it again.
+1. Clone the repository and run **zed: install dev extension** on the folder containing `extension.toml`.
+2. Open and trust your project folder. Open the `.uproject` and choose **Generate**.
+3. Open a C++ file to start clangd.
 
-Setup downloads and verifies the exact Windows x64 LLVM release selected by Unreal's `PreferredClangVersions`. UE 5.8 uses [LLVM 20.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-20.1.8). The extension owns the install at `%LOCALAPPDATA%\ZedUnreal\LLVM-<version>` and sets `LLVM_PATH` for index generation. The companion's `install-llvm` command prepares the tools without generating an index.
+For an unregistered engine, set `UE_ENGINE_ROOT`. If the project has multiple editor targets, set `ZED_UNREAL_TARGET` to the target name.
 
-Set `UE_ENGINE_ROOT` for an unregistered engine build or `ZED_UNREAL_TARGET` to select an editor target.
+## Build and run
 
-After editing the extension, run **zed: rebuild dev extension**. The build also compiles the native Windows companion.
+Use **Alt+Shift+T** or the gutter beside `FileVersion` in the `.uproject`.
 
-## Build and debug
+| Launch | Build first | Use existing binaries |
+| --- | --- | --- |
+| Editor | **Build and Open Unreal Editor** | **Open Unreal Editor** |
+| Standalone game | **Build and Run Game** | **Run Game** |
 
-Builds default to **Win64 Development**. Press **Alt+Shift+T** for tasks or **F4** for debugging.
+The standalone game runs the editor with `-game` and needs no cooked content. Launch-only tasks pass `-SkipCompile`. Unreal can still prompt for missing or incompatible modules. Use **Build OrbitEditor** to build the sample without launching.
 
-- **Build OrbitEditor** builds the sample project's editor target.
-- **Build and Run Game** builds the editor target incrementally and runs the standalone game with `-game`. You can also run it beside `FileVersion` in the `.uproject`.
-- **Open Unreal Editor** opens the project without building or debugging.
-- **Debug Editor** and **Debug Game (Editor)** save all files and rebuild the target with `-Rebuild` before starting CodeLLDB.
+Press **F4** for **Debug Editor** or **Debug Game (Editor)**. Both save all files and force a full rebuild before CodeLLDB starts.
 
-Generated launches disable LLDB's GDB JIT loader to prevent stalls during NVIDIA shader compilation. To debug JIT-generated code, set `settings set plugin.jit-loader.gdb.enable on` in `.zed/debug.json`. Refresh leaves `initCommands` unchanged.
+## Configuration and launch arguments
 
-For unoptimized game code, set `ZED_UNREAL_CONFIG=DebugGame` before starting Zed and refresh from the `.uproject`.
+With the `.uproject` active, press **Ctrl+Shift+P** and run **lsp command selector: toggle**:
+
+- **Unreal: Select Build Configuration** switches between **Development** (default) and **DebugGame** (unoptimized game code). The selection updates the Win64 build, launches, debugger and index without restarting Zed.
+- **Unreal: Reindex C++** refreshes targets, compile commands and launch settings. Run it after changing source files, build rules or launch arguments.
+
+Each project stores its settings in `.zed/unreal.json` beside its `.uproject`. Use one string per argument. The extension supplies the project path and `-game`.
+
+```json
+{
+  "configuration": "Development",
+  "editor": { "arguments": ["-log"] },
+  "game": { "arguments": ["-windowed", "-ResX=1920", "-ResY=1080"] }
+}
+```
+
+Tasks read the file on launch. Reindex after editing it to update the generated `.zed/debug.json` profiles. Custom LLDB `initCommands` are left alone. The default disables LLDB's GDB JIT loader to prevent stalls during NVIDIA shader compilation.
 
 ## C++ index
 
-Open a C++ file to start clangd. **Generate** prepares shared headers once. Open files reuse them while clangd indexes the project in the background.
+Setup installs the engine's preferred LLVM under `%LOCALAPPDATA%\ZedUnreal` and caches each project's index by engine, target and configuration. A `compile_commands.json` in the project root or `build/` takes precedence. Reindexing replaces any running index job for that project without stopping builds.
 
-The generated compilation database, Clang modules and background index live under `%LOCALAPPDATA%\ZedUnreal\Index`. Each extension version, project, engine build, target and configuration gets a separate cache. After upgrading, open the `.uproject` and choose **Generate**. Restart clangd if C++ files were open.
+clangd defaults to four workers. Change `-j=4` in `lsp.clangd.binary.arguments` in `.zed/settings.json` to adjust it. Use **Lint current C++ file** for clang-tidy.
 
-The extension defaults to four clangd workers. To change this, edit `-j=4` in `lsp.clangd.binary.arguments` in the workspace's `.zed/settings.json`. Refresh preserves an explicit worker count.
+## Development
 
-After changing targets, build rules or source files, run **Unreal: Refresh C++ index** beside `FileVersion`. An existing `compile_commands.json` in the project root or `build/` takes precedence. Use **Lint current C++ file** for clang-tidy.
-
-Starting setup or refresh again stops the previous index generation for that project, including its UnrealBuildTool processes. Other builds keep running. If another Unreal process locks `MarketplaceRules.dll`, setup waits up to two minutes for the file and retries the blocked query once.
+Run **zed: rebuild dev extension** to build the extension and Windows companion. Run `cargo test --locked --manifest-path tools/Cargo.toml` for companion tests. `extension.toml` is the only release version source.
