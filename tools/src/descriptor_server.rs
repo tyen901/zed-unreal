@@ -8,11 +8,12 @@ use anyhow::{Context, Result, ensure};
 use crossbeam_channel::select;
 use lsp_server::{Connection, ErrorCode, Message, Notification, ReqQueue, Request, Response};
 use lsp_types::{
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, ExecuteCommandOptions,
-    ExecuteCommandParams, MessageActionItem, MessageType, ServerCapabilities, ShowMessageParams,
-    ShowMessageRequestParams, TextDocumentSyncCapability, TextDocumentSyncOptions, Url,
+    CodeActionParams, CodeActionProviderCapability, DidCloseTextDocumentParams,
+    DidOpenTextDocumentParams, ExecuteCommandOptions, ExecuteCommandParams, MessageActionItem,
+    MessageType, ServerCapabilities, ShowMessageParams, ShowMessageRequestParams,
+    TextDocumentSyncCapability, TextDocumentSyncOptions, Url,
     notification::{DidCloseTextDocument, DidOpenTextDocument, Notification as _, ShowMessage},
-    request::{ExecuteCommand, Request as _, ShowMessageRequest},
+    request::{CodeActionRequest, ExecuteCommand, Request as _, ShowMessageRequest},
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -127,7 +128,7 @@ impl Session<'_> {
                 if self.open.insert(uri, doc.clone()).is_none() && !doc.ready(args).unwrap_or(false)
                 {
                     self.prompt(MessageType::INFO,
-                        "Generate the Unreal C++ index? This downloads the engine's preferred LLVM if needed.".into(),
+                        "Generate Unreal tasks, debug profiles and C++ compile commands? This downloads the engine's preferred LLVM if needed.".into(),
                         Choices::from([("Generate".into(), (doc, Operation::Generate))]))?;
                 }
             }
@@ -143,60 +144,61 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn command(&self, params: serde_json::Value) -> Result<Operation> {
-        let params: ExecuteCommandParams = serde_json::from_value(params)?;
-        ensure!(
-            params.arguments.is_empty(),
-            "Unreal commands take no arguments"
-        );
-        ensure!(!self.open.is_empty(), "Open a .uproject first");
-        match params.command.as_str() {
-            REINDEX => Ok(Operation::Reindex),
-            SELECT => Ok(Operation::Select),
-            _ => anyhow::bail!("Unknown command: {}", params.command),
+    fn actions(&self, params: serde_json::Value) -> Result<Vec<lsp_types::Command>> {
+        let params: CodeActionParams = serde_json::from_value(params)?;
+        let uri = params.text_document.uri;
+        // Never run workspace operations as part of a filtered action such as fix-all on save.
+        if params.context.only.is_some() || !self.open.contains_key(&uri) {
+            return Ok(Vec::new());
         }
+        Ok([REINDEX, SELECT]
+            .into_iter()
+            .map(|title| lsp_types::Command {
+                title: title.into(),
+                command: title.into(),
+                arguments: Some(vec![uri.as_str().into()]),
+            })
+            .collect())
     }
 
-    fn request(&mut self, request: Request) -> Result<Option<Job>> {
+    fn command(&self, params: serde_json::Value) -> Result<Job> {
+        let params: ExecuteCommandParams = serde_json::from_value(params)?;
+        let operation = match params.command.as_str() {
+            REINDEX => Operation::Reindex,
+            SELECT => Operation::Select,
+            _ => anyhow::bail!("Unknown command: {}", params.command),
+        };
+        let doc = match params.arguments.as_slice() {
+            [uri] => self.open.get(&serde_json::from_value::<Url>(uri.clone())?),
+            [] if self.open.len() == 1 => self.open.values().next(),
+            _ => None,
+        }
+        .context("Run this action from the open .uproject with Ctrl+.")?;
+        Ok((doc.clone(), operation))
+    }
+
+    fn request(&self, request: Request) -> Result<Option<Job>> {
         let id = request.id;
-        let operation = if request.method == ExecuteCommand::METHOD {
-            self.command(request.params)
-                .map_err(|e| (ErrorCode::InvalidParams, e.to_string()))
-        } else {
-            Err((ErrorCode::MethodNotFound, "Method not supported".into()))
-        };
-        let operation = match operation {
-            Ok(op) => op,
-            Err((code, message)) => {
-                self.connection
-                    .sender
-                    .send(Response::new_err(id, code as i32, message).into())?;
-                return Ok(None);
-            }
-        };
-        // Acknowledge before opening a picker or starting a long UBT query.
-        self.connection
-            .sender
-            .send(Response::new_ok(id, ()).into())?;
-        // Zed sends no document URI with workspace/executeCommand.
-        if self.open.len() == 1 {
-            return Ok(self
-                .open
-                .values()
-                .next()
-                .map(|doc| (doc.clone(), operation)));
+        let mut job = None;
+        let response = match request.method.as_str() {
+            CodeActionRequest::METHOD => self
+                .actions(request.params)
+                .map(|actions| Response::new_ok(id.clone(), actions)),
+            ExecuteCommand::METHOD => self.command(request.params).map(|selected| {
+                job = Some(selected);
+                Response::new_ok(id.clone(), ())
+            }),
+            _ => Ok(Response::new_err(
+                id.clone(),
+                ErrorCode::MethodNotFound as i32,
+                "Method not supported".into(),
+            )),
         }
-        let mut choices = Choices::new();
-        for doc in self.open.values() {
-            let label = doc.project.strip_prefix(&doc.root)?.display().to_string();
-            choices.insert(label, (doc.clone(), operation));
-        }
-        self.prompt(
-            MessageType::INFO,
-            "Select an Unreal project".into(),
-            choices,
-        )?;
-        Ok(None)
+        .unwrap_or_else(|error| {
+            Response::new_err(id, ErrorCode::InvalidParams as i32, error.to_string())
+        });
+        self.connection.sender.send(response.into())?;
+        Ok(job)
     }
 
     fn selected(&mut self, response: Response) -> Option<Job> {
@@ -278,6 +280,7 @@ fn run(mut command: Command) -> Result<bool> {
 pub fn serve(args: &Args) -> Result<()> {
     let (connection, threads) = Connection::stdio();
     connection.initialize(serde_json::to_value(ServerCapabilities {
+        code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
         execute_command_provider: Some(ExecuteCommandOptions {
             commands: vec![REINDEX.into(), SELECT.into()],
             ..Default::default()
@@ -310,7 +313,7 @@ pub fn serve(args: &Args) -> Result<()> {
                         _ => session.status("Unreal C++ compile commands ready.")?,
                     },
                     Ok(false) => (),
-                    Err(error) => session.prompt(MessageType::ERROR, format!("Unreal indexing failed. {error:#}"),
+                    Err(error) => session.prompt(MessageType::ERROR, format!("Unreal workspace setup failed. {error:#}"),
                         Choices::from([("Retry".into(), job)]))?,
                 }
                 continue;
@@ -353,22 +356,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn commands_select_an_open_project_and_keep_the_operation() -> Result<()> {
+    fn actions_target_the_open_descriptor_that_requested_them() -> Result<()> {
         let (server, client) = Connection::memory();
         let mut session = Session {
             connection: &server,
             open: HashMap::new(),
             prompts: ReqQueue::default(),
         };
-        let request = |command| {
+        let request = |command, uri: &Url| {
             Request::new(
                 1.into(),
                 ExecuteCommand::METHOD.into(),
-                json!({"command":command}),
+                json!({"command":command, "arguments": [uri]}),
             )
         };
-        assert!(session.request(request(REINDEX))?.is_none());
-        assert!(matches!(client.receiver.try_recv()?, Message::Response(r) if r.error.is_some()));
         let root = tempfile::tempdir()?;
         let args = Args::parse_from(["zed-unreal", "serve"]);
         for name in ["A.uproject", "B.uproject"] {
@@ -379,26 +380,27 @@ mod tests {
                 .open
                 .insert(uri.clone(), Document::open(&uri, &args).unwrap());
         }
-        let select = |session: &mut Session<'_>, title: &str| {
-            let Message::Request(prompt) = client.receiver.try_recv().unwrap() else {
-                panic!("expected picker")
-            };
-            session
-                .selected(Response::new_ok(prompt.id, json!({"title":title})))
-                .unwrap()
-        };
-        assert!(session.request(request(SELECT))?.is_none());
+        let uri = Url::from_file_path(root.path().join("B.uproject")).unwrap();
+        let (doc, action) = session.request(request(SELECT, &uri))?.unwrap();
         assert!(matches!(client.receiver.try_recv()?, Message::Response(r) if r.error.is_none()));
-        let (doc, action) = select(&mut session, "B.uproject");
         assert!(doc.project.ends_with("B.uproject"));
         assert_eq!(action, Operation::Select);
         session.select_config(&doc)?;
-        let job = select(&mut session, "DebugGame");
+        let Message::Request(prompt) = client.receiver.try_recv()? else {
+            panic!("expected configuration picker")
+        };
+        let job = session
+            .selected(Response::new_ok(prompt.id, json!({"title":"DebugGame"})))
+            .unwrap();
         assert_eq!(job.1, Operation::Switch(Configuration::DebugGame));
         let command = index_command(&job, &args)?;
         assert!(command.get_args().any(|arg| arg == "DebugGame"));
-        session.open.retain(|_, entry| entry.project == doc.project);
-        let job = session.request(request(REINDEX))?.unwrap();
+        let job = session.request(request(REINDEX, &uri))?.unwrap();
+        assert_eq!(job.0.project, doc.project);
+        assert!(matches!(client.receiver.try_recv()?, Message::Response(r) if r.error.is_none()));
+        session.open.remove(&uri);
+        assert!(session.request(request(REINDEX, &uri))?.is_none());
+        assert!(matches!(client.receiver.try_recv()?, Message::Response(r) if r.error.is_some()));
         assert_eq!(
             index_command(&job, &args)?.get_args().next().unwrap(),
             "refresh"

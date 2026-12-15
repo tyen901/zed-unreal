@@ -25,10 +25,10 @@ Press **F4** for **Debug Editor** or **Debug Game (Editor)**. Both save all file
 
 ## Configuration and launch arguments
 
-With the `.uproject` active, press **Ctrl+Shift+P** and run **lsp command selector: toggle**:
+Press **Ctrl+.** anywhere in the `.uproject` to open Zed's code actions for that project:
 
 - **Unreal: Select Build Configuration** switches between **Development** (default) and **DebugGame** (unoptimized game code). The selection updates the Win64 build, launches, debugger and index without restarting Zed.
-- **Unreal: Reindex C++** refreshes targets, compile commands and launch settings. Run it after changing source files, build rules or launch arguments.
+- **Unreal: Reindex C++** refreshes targets, compile commands and launch settings. Run it after adding or removing source files, changing build rules or editing launch arguments.
 
 Each project stores its settings in `.zed/unreal.json` beside its `.uproject`. Use one string per argument. The extension supplies the project path and `-game`.
 
@@ -44,7 +44,9 @@ Tasks read the file on launch. Reindex after editing it to update the generated 
 
 ## C++ index
 
-Setup installs the engine's preferred LLVM under `%LOCALAPPDATA%\ZedUnreal` and caches each project's index by engine, target and configuration. A `compile_commands.json` in the project root or `build/` takes precedence. Reindexing replaces any running index job for that project without stopping builds.
+**Generate** and **Reindex C++** prepare the compile database. Zed starts clangd when you open a C++ file. The compile commands notification means setup finished, not that clangd finished indexing symbols.
+
+Setup installs the engine's preferred LLVM under `%LOCALAPPDATA%\ZedUnreal` and caches compile commands by engine, target and configuration. A `compile_commands.json` in the project root or `build/` takes precedence. Reindexing replaces any running generation job for that project without stopping builds.
 
 clangd defaults to four workers. Change `-j=4` in `lsp.clangd.binary.arguments` in `.zed/settings.json` to adjust it. Use **Lint current C++ file** for clang-tidy.
 

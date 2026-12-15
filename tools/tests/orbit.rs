@@ -54,8 +54,12 @@ fn server_offers_generation_and_configuration_for_orbit() -> Result<()> {
             "uri": uri, "languageId": "Unreal Project", "version": 1,
             "text": fs::read_to_string(project)?
         }}}),
-        json!({"id": 2, "method": "workspace/executeCommand", "params": {"command": select}}),
-        json!({"id": 3, "method": "shutdown"}),
+        json!({"id": 2, "method": "textDocument/codeAction", "params": {
+            "textDocument": {"uri": uri}, "context": {"diagnostics": []},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
+        }}),
+        json!({"id": 3, "method": "workspace/executeCommand", "params": {"command": select, "arguments": [uri]}}),
+        json!({"id": 4, "method": "shutdown"}),
         json!({"method": "exit"}),
     ] {
         serde_json::from_value::<Message>(message)?.write(&mut input)?;
@@ -69,13 +73,27 @@ fn server_offers_generation_and_configuration_for_orbit() -> Result<()> {
         Ok(serde_json::to_value(message)?)
     };
     let capabilities = &next()?["result"]["capabilities"];
+    assert_eq!(capabilities["codeActionProvider"], true);
     let commands = &capabilities["executeCommandProvider"]["commands"];
     assert_eq!(commands, &json!(["Unreal: Reindex C++", select]));
     let generate = next()?;
     assert_eq!(generate["method"], "window/showMessageRequest");
     assert_eq!(generate["params"]["actions"][0]["title"], "Generate");
+    let actions = next()?;
+    assert_eq!(actions["id"], 2);
+    assert_eq!(actions["result"].as_array().unwrap().len(), 2);
+    for (action, title) in actions["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(commands.as_array().unwrap())
+    {
+        assert_eq!(&action["title"], title);
+        assert_eq!(&action["command"], title);
+        assert_eq!(action["arguments"], json!([uri]));
+    }
     let response = next()?;
-    assert_eq!(response["id"], 2);
+    assert_eq!(response["id"], 3);
     assert!(response.get("error").is_none(), "{response}");
     let picker = next()?;
     assert_eq!(picker["method"], "window/showMessageRequest");
