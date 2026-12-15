@@ -2,9 +2,9 @@
 
 Build, run and debug Unreal C++ projects on Windows. Requires Zed, Rust, Visual Studio C++ tools and Unreal Engine 5.8 or later.
 
-## Setup
+## Installation
 
-1. Clone the repository and run **zed: install dev extension** on the folder containing `extension.toml`.
+1. Clone the [latest release](https://github.com/tyen901/zed-unreal/releases/latest) tag into a dedicated folder. Run **zed: install dev extension** and select that folder, not your development checkout.
 2. Open and trust your project folder. Open the `.uproject` and choose **Generate**.
 3. Open a C++ file to start clangd.
 
@@ -50,4 +50,27 @@ clangd defaults to four workers. Change `-j=4` in `lsp.clangd.binary.arguments` 
 
 ## Development
 
-Run **zed: rebuild dev extension** to build the extension and Windows companion. Run `cargo test --locked --manifest-path tools/Cargo.toml` for companion tests. `extension.toml` is the only release version source.
+Keep the release installed in Zed. From the root of a separate development checkout, run the local companion with Cargo:
+
+```sh
+cargo test --locked --manifest-path tools/Cargo.toml
+cargo test --locked --manifest-path tools/Cargo.toml --test orbit -- --ignored
+```
+
+The first command includes the language server test and needs no engine. The second uses UnrealBuildTool on a temporary copy of Orbit to check indexing, tasks, debugger launches and configuration changes. It uses the engine's preferred LLVM, downloading it if needed.
+
+To try the local build on the sample itself:
+
+```sh
+cargo run --locked --manifest-path tools/Cargo.toml -- configure --project samples/Orbit
+cargo run --locked --manifest-path tools/Cargo.toml -- run-editor --project samples/Orbit
+cargo run --locked --manifest-path tools/Cargo.toml -- run-game --project samples/Orbit
+```
+
+`configure` writes the sample's tasks and debug profiles using the local executable. Zed's Unreal commands still use the installed extension and can regenerate those files.
+
+### Testing the full extension in Zed
+
+Run **zed: install dev extension** on the development checkout, then open `samples/Orbit` as a workspace. Use **zed: rebuild dev extension** after changes. This replaces the installed version for all workspaces. Reinstall the release folder when finished.
+
+`extension.toml` is the only release version source.
