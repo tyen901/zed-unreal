@@ -1,6 +1,5 @@
 use crate::{
-    Args, engine, index, job,
-    llvm::Llvm,
+    Args, engine, job,
     profile::{Configuration, Profile},
     workspace, workspace_root,
 };
@@ -23,6 +22,8 @@ use std::{
 
 const REINDEX: &str = "Unreal: Reindex C++";
 const SELECT: &str = "Unreal: Select Build Configuration";
+const REFRESH: &str = "Unreal: Refresh Workspace";
+const ACTIONS: [&str; 3] = [REINDEX, SELECT, REFRESH];
 
 #[derive(Clone)]
 struct Document {
@@ -36,32 +37,13 @@ impl Document {
         let root = workspace_root(args.workspace.as_deref(), &project).ok()?;
         Some(Self { project, root })
     }
-
-    fn ready(&self, args: &Args) -> Result<bool> {
-        let descriptor: engine::Descriptor = crate::files::read_json(&self.project)?;
-        let engine = descriptor.engine(&self.project, args.engine.as_deref())?;
-        let llvm = Llvm::preferred(&engine)?;
-        let clangd = llvm.bin("clangd.exe");
-        let Some(path) = workspace::configured_database(&self.root, &clangd) else {
-            return Ok(false);
-        };
-        let Some(targets) = engine.cached_targets() else {
-            return Ok(false);
-        };
-        let target = engine::pick(&targets, args.target.as_deref())?;
-        let profile = Profile::load(&self.project)?;
-        let output = engine
-            .cache_dir
-            .join(&target.name)
-            .join(profile.configuration.name());
-        let db = index::Database::resolve(llvm, &self.project, &output);
-        Ok(path == db.dir && clangd.is_file() && db.available())
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     Generate,
+    Upgrade,
+    Refresh,
     Reindex,
     Select,
     Switch(Configuration),
@@ -125,12 +107,28 @@ impl Session<'_> {
                 let Some(doc) = Document::open(&uri, args) else {
                     return Ok(());
                 };
-                if self.open.insert(uri, doc.clone()).is_none() && !doc.ready(args).unwrap_or(false)
-                {
-                    self.prompt(MessageType::INFO,
-                        "Generate Unreal tasks, debug profiles and C++ compile commands? This downloads the engine's preferred LLVM if needed.".into(),
-                        Choices::from([("Generate".into(), (doc, Operation::Generate))]))?;
+                if self.open.insert(uri, doc.clone()).is_some() {
+                    return Ok(());
                 }
+                let (title, operation, message) = match workspace::setup(&doc.root, &doc.project) {
+                    Ok(workspace::Setup::New) => (
+                        "Generate",
+                        Operation::Generate,
+                        "Generate Unreal tasks, debug profiles and C++ compile commands?",
+                    ),
+                    Ok(workspace::Setup::Outdated) => (
+                        "Upgrade",
+                        Operation::Upgrade,
+                        "Upgrade this Unreal workspace and prepare a fresh C++ index with standalone clangd?",
+                    ),
+                    Ok(workspace::Setup::Current) => return Ok(()),
+                    Err(error) => return self.status(&format!("{error:#}")),
+                };
+                self.prompt(
+                    MessageType::INFO,
+                    message.into(),
+                    Choices::from([(title.into(), (doc, operation))]),
+                )?;
             }
             DidCloseTextDocument::METHOD => {
                 if let Ok(closed) =
@@ -151,7 +149,7 @@ impl Session<'_> {
         if params.context.only.is_some() || !self.open.contains_key(&uri) {
             return Ok(Vec::new());
         }
-        Ok([REINDEX, SELECT]
+        Ok(ACTIONS
             .into_iter()
             .map(|title| lsp_types::Command {
                 title: title.into(),
@@ -165,6 +163,7 @@ impl Session<'_> {
         let params: ExecuteCommandParams = serde_json::from_value(params)?;
         let operation = match params.command.as_str() {
             REINDEX => Operation::Reindex,
+            REFRESH => Operation::Refresh,
             SELECT => Operation::Select,
             _ => anyhow::bail!("Unknown command: {}", params.command),
         };
@@ -239,10 +238,9 @@ impl Session<'_> {
 fn index_command((doc, operation): &Job, args: &Args) -> Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .arg(if *operation == Operation::Reindex {
-            "refresh"
-        } else {
-            "configure"
+        .arg(match operation {
+            Operation::Upgrade | Operation::Refresh | Operation::Reindex => "refresh",
+            _ => "configure",
         })
         .arg("--project")
         .arg(&doc.project)
@@ -282,7 +280,7 @@ pub fn serve(args: &Args) -> Result<()> {
     connection.initialize(serde_json::to_value(ServerCapabilities {
         code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
         execute_command_provider: Some(ExecuteCommandOptions {
-            commands: vec![REINDEX.into(), SELECT.into()],
+            commands: ACTIONS.into_iter().map(String::from).collect(),
             ..Default::default()
         }),
         text_document_sync: Some(TextDocumentSyncCapability::Options(
@@ -310,6 +308,8 @@ pub fn serve(args: &Args) -> Result<()> {
                 match result {
                     Ok(true) => match job.1 {
                         Operation::Switch(config) => session.status(&format!("Unreal: Win64 {} ready.", config.name()))?,
+                        Operation::Upgrade => session.status("Unreal workspace upgraded.")?,
+                        Operation::Refresh => session.status("Unreal workspace refreshed.")?,
                         _ => session.status("Unreal C++ compile commands ready.")?,
                     },
                     Ok(false) => (),
@@ -337,7 +337,11 @@ pub fn serve(args: &Args) -> Result<()> {
             session.select_config(&job.0)?;
             continue;
         }
-        session.status("Preparing Unreal C++ compile commands...")?;
+        session.status(match job.1 {
+            Operation::Upgrade => "Upgrading Unreal workspace...",
+            Operation::Refresh => "Refreshing Unreal workspace...",
+            _ => "Preparing Unreal C++ compile commands...",
+        })?;
         let command = index_command(&job, args)?;
         let sender = results.clone();
         std::thread::spawn(move || {
@@ -354,6 +358,62 @@ mod tests {
     use super::*;
     use clap::Parser;
     use serde_json::json;
+
+    #[test]
+    fn bundled_clangd_prompts_for_upgrade_and_current_setup_opens_silently() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("Orbit.uproject");
+        std::fs::write(&project, "{}")?;
+        std::fs::create_dir(temp.path().join(".zed"))?;
+        let uri = Url::from_file_path(&project).unwrap();
+        let args = Args::parse_from(["zed-unreal", "serve"]);
+        let (server, client) = Connection::memory();
+        let mut session = Session {
+            connection: &server,
+            open: HashMap::new(),
+            prompts: ReqQueue::default(),
+        };
+        let open = |distribution: &str| -> Result<Notification> {
+            let path = crate::files::data_dir()?
+                .join(distribution)
+                .join("bin/clangd.exe");
+            std::fs::write(temp.path().join(".zed/settings.json"), json!({
+                "lsp":{"clangd":{"binary":{"path":path,"arguments":["--compile-commands-dir=build"]}}}
+            }).to_string())?;
+            Ok(Notification::new(
+                DidOpenTextDocument::METHOD.into(),
+                json!({
+                    "textDocument":{"uri":uri,"languageId":"Unreal Project","version":1,"text":"{}"}
+                }),
+            ))
+        };
+        session.notification(open("LLVM-20.1.8")?, &args)?;
+        let Message::Request(prompt) = client.receiver.try_recv()? else {
+            panic!("expected upgrade prompt");
+        };
+        assert_eq!(
+            prompt.params["actions"],
+            json!([{"title":"Upgrade"},{"title":"Not now"}])
+        );
+        let job = session
+            .selected(Response::new_ok(prompt.id, json!({"title":"Upgrade"})))
+            .unwrap();
+        assert_eq!(job.1, Operation::Upgrade);
+        assert_eq!(
+            index_command(&job, &args)?.get_args().next().unwrap(),
+            "refresh"
+        );
+        session.open.clear();
+        session.notification(open("clangd-20.1.8")?, &args)?;
+        assert!(client.receiver.try_recv().is_err());
+        let job = session.command(json!({"command":REFRESH,"arguments":[uri]}))?;
+        assert_eq!(job.1, Operation::Refresh);
+        assert_eq!(
+            index_command(&job, &args)?.get_args().next().unwrap(),
+            "refresh"
+        );
+        Ok(())
+    }
 
     #[test]
     fn actions_target_the_open_descriptor_that_requested_them() -> Result<()> {

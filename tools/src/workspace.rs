@@ -9,11 +9,8 @@ use jsonc_parser::{
     cst::{CstInputValue as Value, CstObject, CstRootNode},
     json,
 };
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use semver::Version;
+use std::{collections::BTreeMap, fs, path::Path};
 
 const DATABASE_ARG: &str = "--compile-commands-dir=";
 const DISABLE_JIT: &str = "settings set plugin.jit-loader.gdb.enable off";
@@ -78,20 +75,75 @@ fn entries(path: &Path, mut wanted: BTreeMap<String, Value>) -> Result<()> {
     })
 }
 
-pub fn configured_database(root: &Path, clangd: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(root.join(".zed/settings.json")).ok()?;
-    let settings = CstRootNode::parse(&text, &ParseOptions::default())
-        .ok()?
-        .to_serde_value()?;
-    let binary = &settings["lsp"]["clangd"]["binary"];
-    if Path::new(binary["path"].as_str()?) != clangd {
-        return None;
+#[derive(Debug, PartialEq, Eq)]
+pub enum Setup {
+    New,
+    Outdated,
+    Current,
+}
+
+fn read_jsonc(path: &Path) -> Result<serde_json::Value> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::Value::Null);
+        }
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", path.display())),
+    };
+    let doc = CstRootNode::parse(
+        text.trim_start_matches('\u{feff}'),
+        &ParseOptions::default(),
+    )
+    .with_context(|| format!("Invalid JSONC at {}", path.display()))?;
+    Ok(doc.to_serde_value().unwrap_or_default())
+}
+
+// Inspect generated settings, not the presence of a machine-local index or toolchain.
+pub fn setup(root: &Path, project: &Path) -> Result<Setup> {
+    let tasks = read_jsonc(&root.join(".zed/tasks.json"))?;
+    let mut projects = tasks
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|task| task["env"]["ZED_UNREAL_PROJECT"].as_str())
+        .peekable();
+    let has_projects = projects.peek().is_some();
+    let generated = projects.any(|path| root.join(path) == project);
+    if !generated && (has_projects || project.parent() != Some(root)) {
+        return Ok(Setup::New);
     }
-    let args = binary["arguments"].as_array()?;
-    args.iter().find_map(|arg| {
-        let path = arg.as_str()?.strip_prefix(DATABASE_ARG)?;
-        Some(root.join(path))
-    })
+
+    let settings = read_jsonc(&root.join(".zed/settings.json"))?;
+    let binary = &settings["lsp"]["clangd"]["binary"];
+    let data = crate::files::data_dir()?;
+    let server = binary["path"]
+        .as_str()
+        .map(Path::new)
+        .and_then(|path| path.strip_prefix(&data).ok())
+        .filter(|path| path.ends_with("bin/clangd.exe"))
+        .and_then(|path| path.iter().next()?.to_str());
+    if server.is_some_and(|name| name.starts_with("LLVM-")) {
+        return Ok(Setup::Outdated);
+    }
+    let index = data.join("Index");
+    let version = binary["arguments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|arg| {
+            let path = Path::new(arg.as_str()?.strip_prefix(DATABASE_ARG)?);
+            let version = path.strip_prefix(&index).ok()?.iter().next()?.to_str()?;
+            Version::parse(version).ok()
+        });
+    let current = Version::parse(env!("EXTENSION_VERSION"))?;
+    if version.as_ref().is_some_and(|version| version < &current) {
+        return Ok(Setup::Outdated);
+    }
+    if generated || version.is_some() || server.is_some_and(|name| name.starts_with("clangd-")) {
+        Ok(Setup::Current)
+    } else {
+        Ok(Setup::New)
+    }
 }
 
 fn option_name(arg: &str) -> &str {
@@ -284,11 +336,7 @@ pub fn configure(
         debug(&project.target.kind, launch.arguments.clone());
     }
     entries(&directory.join("debug.json"), launches)?;
-    settings(
-        &directory.join("settings.json"),
-        &db.llvm.bin("clangd.exe"),
-        &db.dir,
-    )?;
+    settings(&directory.join("settings.json"), &db.llvm.clangd(), &db.dir)?;
     save_profile(project)
 }
 
@@ -399,15 +447,56 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn open_files_use_native_preambles_and_respect_user_options() -> Result<()> {
+    fn setup_is_project_scoped_and_only_upgrades_known_older_settings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let project = root.join("My Game/Orbit.uproject");
+        let data = crate::files::data_dir()?;
+        fs::create_dir(root.join(".zed"))?;
+        let path = root.join(".zed/settings.json");
+        let clangd = data.join("clangd-20.1.8/bin/clangd.exe");
+        let index = data.join("Index");
+        assert_eq!(setup(root, &project)?, Setup::New);
+        fs::write(
+            root.join(".zed/tasks.json"),
+            r#"[{"env":{"ZED_UNREAL_PROJECT":"My Game/Orbit.uproject"}}]"#,
+        )?;
+        assert_eq!(setup(root, &project)?, Setup::Current);
+        settings(&path, &clangd, &index.join("0.1.0/cache"))?;
+        assert_eq!(setup(root, &project)?, Setup::Outdated);
+        assert_eq!(setup(root, &root.join("Other.uproject"))?, Setup::New);
+        for db in [
+            index.join(env!("EXTENSION_VERSION")).join("missing"),
+            index.join("999.0.0/cache"),
+            root.join("build"),
+        ] {
+            settings(&path, &clangd, &db)?;
+            assert_eq!(setup(root, &project)?, Setup::Current);
+        }
+        settings(
+            &path,
+            &root.join("custom/bin/clangd.exe"),
+            &root.join("build"),
+        )?;
+        assert_eq!(setup(root, &project)?, Setup::Current);
+        Ok(())
+    }
+
+    #[test]
+    fn switching_to_standalone_clangd_preserves_user_options() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join(".zed/settings.json");
         fs::create_dir(path.parent().unwrap())?;
-        let clangd = Path::new("C:/LLVM/bin/clangd.exe");
+        let llvm = crate::llvm::Llvm {
+            root: temp.path().join("LLVM-20.1.8"),
+            version: semver::Version::new(20, 1, 8),
+        };
+        let legacy = llvm.bin("clangd.exe");
+        let clangd = &llvm.clangd();
+        assert_eq!(clangd, &temp.path().join("clangd-20.1.8/bin/clangd.exe"));
         let db = temp.path().join("Project With Spaces");
         let arg = format!("--compile-commands-dir={}", db.display());
-        settings(&path, clangd, &db)?;
-        assert_eq!(configured_database(temp.path(), clangd), Some(db.clone()));
+        settings(&path, &legacy, &db)?;
         let defaults: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
         assert_eq!(
             defaults["lsp"]["clangd"]["binary"]["arguments"],
@@ -417,7 +506,12 @@ mod tests {
             &path,
             r#"{"lsp":{"clangd":{"binary":{"arguments":["-pch-storage=disk","--compile-commands-dir=old","--clang-tidy","-compile-commands-dir","old","-j8"]}}}}"#,
         )?;
+        settings(&path, &legacy, &db)?;
         settings(&path, clangd, &db)?;
+        assert_eq!(
+            read_jsonc(&path)?["lsp"]["clangd"]["binary"]["path"],
+            clangd.to_string_lossy().as_ref()
+        );
         let updated = fs::read(&path)?;
         settings(&path, clangd, &db)?;
         assert_eq!(updated, fs::read(&path)?);

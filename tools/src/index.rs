@@ -123,6 +123,7 @@ impl LaunchSettings {
                 project.parent().unwrap(),
                 engine,
                 &llvm.bin("clang-cl.exe"),
+                &llvm.clangd(),
             )?;
             println!(
                 "{files} source commands, {headers} headers, {generated} generated files, {units} background translation units. UBT {:.2}s, database {:.2}s.",

@@ -40,26 +40,26 @@ impl Llvm {
 
     pub fn ensure(engine: &Engine) -> Result<Self> {
         let llvm = Self::preferred(engine)?;
-        install::install(&llvm.root, &llvm.version).with_context(|| {
+        install::install(&llvm).with_context(|| {
             format!(
-                "UE {} requires LLVM {} in {}",
-                engine.version,
-                llvm.version,
-                llvm.root.display()
+                "Preparing LLVM and standalone clangd {} for UE {}",
+                llvm.version, engine.version
             )
         })?;
         Ok(llvm)
     }
 
+    fn clangd_root(&self) -> PathBuf {
+        self.root.with_file_name(format!("clangd-{}", self.version))
+    }
+
+    pub fn clangd(&self) -> PathBuf {
+        self.clangd_root().join("bin/clangd.exe")
+    }
+
     pub fn bin(&self, tool: &str) -> PathBuf {
         self.root.join("bin").join(tool)
     }
-}
-
-fn has_tools(root: &Path, version: &Version) -> bool {
-    ["clang-cl.exe", "clangd.exe", "clang-tidy.exe"]
-        .iter()
-        .all(|tool| matches_version(&root.join("bin").join(tool), version))
 }
 
 fn matches_version(path: &Path, version: &Version) -> bool {

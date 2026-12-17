@@ -75,13 +75,23 @@ fn server_offers_generation_and_configuration_for_orbit() -> Result<()> {
     let capabilities = &next()?["result"]["capabilities"];
     assert_eq!(capabilities["codeActionProvider"], true);
     let commands = &capabilities["executeCommandProvider"]["commands"];
-    assert_eq!(commands, &json!(["Unreal: Reindex C++", select]));
+    assert_eq!(
+        commands,
+        &json!(["Unreal: Reindex C++", select, "Unreal: Refresh Workspace"])
+    );
     let generate = next()?;
     assert_eq!(generate["method"], "window/showMessageRequest");
     assert_eq!(generate["params"]["actions"][0]["title"], "Generate");
+    assert_eq!(
+        generate["params"]["message"],
+        "Generate Unreal tasks, debug profiles and C++ compile commands?"
+    );
     let actions = next()?;
     assert_eq!(actions["id"], 2);
-    assert_eq!(actions["result"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        actions["result"].as_array().unwrap().len(),
+        commands.as_array().unwrap().len()
+    );
     for (action, title) in actions["result"]
         .as_array()
         .unwrap()
@@ -104,6 +114,76 @@ fn server_offers_generation_and_configuration_for_orbit() -> Result<()> {
     Ok(())
 }
 
+fn modules(
+    db: &Path,
+) -> Result<std::collections::BTreeMap<std::path::PathBuf, std::time::SystemTime>> {
+    let mut modules = std::collections::BTreeMap::new();
+    for entry in WalkDir::new(db.join("Modules")) {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|ext| ext == "pcm") {
+            modules.insert(entry.path().to_owned(), entry.metadata()?.modified()?);
+        }
+    }
+    Ok(modules)
+}
+
+fn check_index(root: &Path, db: &Path, file: &Path, binary: &Value) -> Result<()> {
+    let before = modules(db)?;
+    ensure!(!before.is_empty(), "No prewarmed Clang module");
+    let mut child = Command::new(binary["path"].as_str().unwrap())
+        .args(
+            binary["arguments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap()),
+        )
+        .arg("--log=error")
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    for message in [
+        json!({"id":1,"method":"initialize","params":{"rootUri":Url::from_directory_path(root).unwrap(),"capabilities":{}}}),
+        json!({"method":"initialized","params":{}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{
+            "uri":Url::from_file_path(file).unwrap(),"languageId":"cpp","version":1,"text":fs::read_to_string(file)?
+        }}}),
+        json!({"id":2,"method":"sync","params":{}}),
+        // OrbitBeacon is not included by the open file, so this needs the background index.
+        json!({"id":3,"method":"workspace/symbol","params":{"query":"AOrbitBeacon"}}),
+        json!({"id":4,"method":"shutdown"}),
+        json!({"method":"exit"}),
+    ] {
+        serde_json::from_value::<Message>(message)?.write(&mut input)?;
+    }
+    drop(input);
+    let output = child.wait_with_output()?;
+    ensure!(output.status.success(), "clangd exited {}", output.status);
+    let mut stdout = output.stdout.as_slice();
+    let mut indexed = false;
+    while let Some(message) = Message::read(&mut stdout)? {
+        let message = serde_json::to_value(message)?;
+        ensure!(message["error"].is_null(), "{message}");
+        if message["id"] == 3 {
+            indexed = message["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|symbol| symbol["name"] == "AOrbitBeacon");
+        }
+        if message["method"] == "textDocument/publishDiagnostics" {
+            for diagnostic in message["params"]["diagnostics"].as_array().unwrap() {
+                ensure!(diagnostic["severity"] != 1, "{diagnostic}");
+            }
+        }
+    }
+    ensure!(indexed, "clangd did not index AOrbitBeacon");
+    assert_eq!(before, modules(db)?, "clangd rebuilt the prewarmed module");
+    Ok(())
+}
+
 fn check_workspace(root: &Path, config: &str, source: &str) -> Result<()> {
     let read = |file: &str| -> Result<Value> {
         Ok(serde_json::from_slice(&fs::read(
@@ -112,7 +192,8 @@ fn check_workspace(root: &Path, config: &str, source: &str) -> Result<()> {
     };
     assert_eq!(read("unreal.json")?["configuration"], config);
     let settings = read("settings.json")?;
-    let args = &settings["lsp"]["clangd"]["binary"]["arguments"];
+    let binary = &settings["lsp"]["clangd"]["binary"];
+    let args = &binary["arguments"];
     let db = args
         .as_array()
         .unwrap()
@@ -131,6 +212,24 @@ fn check_workspace(root: &Path, config: &str, source: &str) -> Result<()> {
         file.display(),
         db.display()
     );
+
+    let compiler = Path::new(entries[0]["arguments"][0].as_str().unwrap());
+    let llvm = compiler.parent().unwrap().parent().unwrap();
+    let version = llvm
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_prefix("LLVM-")
+        .unwrap();
+    assert_eq!(
+        Path::new(binary["path"].as_str().unwrap()),
+        llvm.with_file_name(format!("clangd-{version}"))
+            .join("bin/clangd.exe")
+    );
+    if source.ends_with("Orbit.cpp") {
+        check_index(root, db, &file, binary)?;
+    }
 
     let tasks = read("tasks.json")?;
     let tasks = tasks.as_array().unwrap();

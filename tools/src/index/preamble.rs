@@ -1,6 +1,7 @@
-use super::commands::write_content;
+use super::{CDB, commands::write_content};
 use anyhow::{Context, Result, ensure};
 use std::{
+    fs,
     path::Path,
     process::{Command, Stdio},
     time::Instant,
@@ -50,33 +51,40 @@ pub(super) fn prepare(
     dir: &Path,
     cwd: &Path,
     compiler: &Path,
+    clangd: &Path,
     header: &Path,
     response: &Path,
 ) -> Result<Prefix> {
     let start = Instant::now();
     let prefix = module_flags(dir, header)?;
 
-    // Match clangd's preamble flags so it can reuse the module.
-    let output = Command::new(compiler)
+    // Even at the same version, clang-cl and standalone clangd use different module keys.
+    // Parse just the forced includes, without publishing a synthetic project source.
+    let temp = tempfile::tempdir_in(dir)?;
+    let source = temp.path().join("warmup.cpp");
+    fs::write(&source, "// Shared Unreal header\n")?;
+    let commands = serde_json::json!([{
+        "directory": cwd,
+        "file": source,
+        "arguments": [compiler, prefix.editor, format!("@{}", response.display()), "-DZED_UNREAL_PCH", source]
+    }]);
+    fs::write(temp.path().join(CDB), serde_json::to_vec(&commands)?)?;
+    let output = Command::new(clangd)
         .current_dir(cwd)
-        .arg(&prefix.editor)
-        .arg(format!("@{}", response.display()))
+        .arg(format!("--compile-commands-dir={}", temp.path().display()))
+        .arg(format!("--check={}", source.display()))
         .args([
-            "/Zs",
-            "-DZED_UNREAL_PCH",
-            "/clang:-fparse-all-comments",
-            "-Xclang",
-            "-fretain-comments-from-system-headers",
-            "-Xclang",
-            "-skip-function-bodies",
-            "-",
+            "--enable-config=false",
+            "--clang-tidy=false",
+            "--check-locations=false",
+            "--log=error",
         ])
         .stdin(Stdio::null())
         .output()
-        .context("Preparing the shared Unreal header with clang-cl")?;
+        .context("Preparing the shared Unreal header with standalone clangd")?;
     ensure!(
         output.status.success(),
-        "clang-cl {}: {}{}",
+        "clangd {}: {}{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
@@ -91,7 +99,6 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn cache_uses_the_ubt_variant_and_keeps_the_uht_file_id_private() -> Result<()> {

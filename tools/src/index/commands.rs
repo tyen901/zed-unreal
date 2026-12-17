@@ -22,6 +22,7 @@ struct Publisher<'a> {
     output: &'a Path,
     project: &'a Path,
     engine: &'a Path,
+    clangd: &'a Path,
     sources: Regex,
     entries: Vec<CompileCommand>,
     preambles: HashMap<PathBuf, preamble::Prefix>,
@@ -57,11 +58,13 @@ pub(super) fn publish(
     root: &Path,
     engine: &Engine,
     compiler: &Path,
+    clangd: &Path,
 ) -> Result<(usize, usize, usize, usize)> {
     let mut db = Publisher {
         output: dir,
         project: root,
         engine: &engine.root.join("Engine"),
+        clangd,
         sources: Regex::new(&format!("(?i)^{PROJECT_SOURCES}$"))?,
         entries: Vec::new(),
         preambles: HashMap::new(),
@@ -119,6 +122,7 @@ impl Publisher<'_> {
             self.output,
             &self.engine.join("Source"),
             &settings.compiler_path,
+            self.clangd,
             header,
             response,
         )?;
@@ -289,9 +293,9 @@ mod tests {
         fs::write(root.join("Source/Game/Native.c"), "")?;
         let json = data.to_string();
         let details = serde_json::from_str(&json)?;
-        let compiler = Path::new("clang-cl.exe");
+        let (compiler, clangd) = (Path::new("clang-cl.exe"), Path::new("clangd.exe"));
         assert_eq!(
-            publish(&details, &output, &root, &engine, compiler)?,
+            publish(&details, &output, &root, &engine, compiler, clangd)?,
             (3, 2, 4, 3)
         );
         let database = fs::read(output.join(CDB))?;
@@ -321,7 +325,7 @@ mod tests {
             }
         }
         assert!(expected.is_empty());
-        publish(&details, &output, &root, &engine, compiler)?;
+        publish(&details, &output, &root, &engine, compiler, clangd)?;
         assert_eq!(database, fs::read(output.join(CDB))?);
         Ok(())
     }

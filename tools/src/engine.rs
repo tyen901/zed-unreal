@@ -169,7 +169,7 @@ impl Descriptor {
         let cache_dir = crate::files::data_dir()?
             .join("Index")
             .join(env!("EXTENSION_VERSION"))
-            .join(format!("{:016x}", key.finish()));
+            .join(format!("clangd-{:016x}", key.finish()));
         Ok(Engine {
             root,
             version,

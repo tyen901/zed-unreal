@@ -152,6 +152,7 @@ fn main() -> Result<()> {
     if matches!(args.action, Action::InstallLlvm) {
         let llvm = llvm::Llvm::ensure(&engine)?;
         println!("LLVM {} at {}", llvm.version, llvm.root.display());
+        println!("Standalone clangd at {}", llvm.clangd().display());
         return Ok(());
     }
     let mut profile = Profile::load(&path)?;
